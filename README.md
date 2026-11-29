@@ -11,7 +11,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="Images/AAP4-Slideshow-Dark.png">
-  <img alt="App Auto-Patch 4: the dashboard, the menu bar while installers download, an update prompt with deferral options, the menu bar badge while updates wait, the deferral history on the dashboard, and the menu bar once every app is up to date" src="Images/AAP4-Slideshow-Light.png" width="720">
+  <img alt="App Auto-Patch 4: the dashboard, the menu bar while installers download, an update prompt with deferral options, the menu bar badge while updates wait, an app in the menu bar offering Update, the confirmation before that one app updates, the Needs Update list with Update buttons and the deferral history, and the menu bar once every app is up to date" src="Images/AAP4-Slideshow-Light.png" width="720">
 </picture>
 
 ### Highlights
