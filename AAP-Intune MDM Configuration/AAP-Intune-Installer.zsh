@@ -6,7 +6,7 @@
 # https://github.com/App-Auto-Patch/App-Auto-Patch
 # by Andrew Spokes (@TechTrekkie)
 # 2026/01/29
-# Hash currently set to the 3.7.6 version
+# Hash currently set to the 3.7.7 version
 
 # Path to the AAP working folder:
 AAP_FOLDER="/Library/Management/AppAutoPatch"
