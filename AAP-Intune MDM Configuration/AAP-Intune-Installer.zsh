@@ -19,7 +19,7 @@ AAP_LOCAL_PLIST="${AAP_FOLDER}/xyz.techitout.appAutoPatch" # No trailing ".plist
 INSTALL_VERSION="main"
 
 # Hash of downloaded script for security reasons:
-HASH_CHECK=542679a4b09d1f3a9a16f9a26d674e8f6804cd3bc0b3f6c497dd2530c1e56339
+HASH_CHECK=4d0d316d1e6d5c25c0664bcd63f60c8f18ef7f914ee6c96452642dba2962c1e7
 
 # Temporary download folder
 AAP_TEMP="/var/tmp/temp_aap"
