@@ -26,7 +26,7 @@
 
 scriptVersion="3.8.0"
 scriptDate="2026/12/02"
-scriptBuild="3.8.0.2612021503"
+scriptBuild="3.8.0.2612021549"
 scriptFunctionalName="App Auto-Patch"
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 autoload -Uz is-at-least
@@ -586,8 +586,13 @@ set_defaults() {
     # managed > CLI > local precedence chain in get_preferences works (see zoom_call_active_check).
     brewBinary=""
     brewBrewUser=""
-    brewSupersedingLabels=""
     brewCasksAllowed=""
+    brewWrapperMode=""
+    brewPrefix=""
+    brewBinaryChecked=""
+    brewBinaryUsable=""
+    brewOutdatedChecked=""
+    brewOutdatedKnown=""
 
     # InteractiveMode 1 or 2 only (not 0): When TRUE (default), apps that are NOT currently open
     # are silently patched in the background before the user dialog is shown. Only apps with
@@ -1671,7 +1676,9 @@ get_preferences() {
         defaults delete "${appAutoPatchLocalPLIST}" ExcludedBackgroundLabels 2> /dev/null
         defaults delete "${appAutoPatchLocalPLIST}" DiscoveredLabels 2> /dev/null
         defaults delete "${appAutoPatchLocalPLIST}" HomebrewDiscoveredPackages 2> /dev/null
+        defaults delete "${appAutoPatchLocalPLIST}" HomebrewQueue 2> /dev/null
         defaults delete "${appAutoPatchLocalPLIST}" HomebrewSupersededLabels 2> /dev/null
+        defaults delete "${appAutoPatchLocalPLIST}" HomebrewFailures 2> /dev/null
         fi
 
         if [[ "${deferral_timer_reset_all_option}" == "TRUE" ]]; then
@@ -7825,6 +7832,12 @@ _label_allowed_by_policy() {
     local candidate="${1}"
     [[ -z "${candidate}" ]] && return 1
     (( ${aapPolicyIgnored[(Ie)${candidate}]} )) && return 1
+    # Homebrew labels follow the Homebrew settings, not ignore-all (Installomator never
+    # patches them, so "*" in IgnoredLabels does not exclude them).
+    if is_brew_label "${candidate}"; then
+        homebrew_label_allowed "${candidate}"
+        return
+    fi
     if [[ "${aapPolicyIgnoreAll}" == "TRUE" ]]; then
         { (( ${aapPolicyRequired[(Ie)${candidate}]} )) || (( ${aapPolicyOptional[(Ie)${candidate}]} )); } && return 0
         return 1
@@ -7915,7 +7928,11 @@ workflow_pending_apps_dialog() {
             # dialog instead of continuing to advertise an update that will never be installed.
             log_verbose "Pending apps dialog: pruning '${_label}' from the queue (excluded by IgnoredLabels policy)."
             remove_aap_report_item "${_label}"
-            remove_discovered_label "${_label}"
+            if is_brew_label "${_label}"; then
+                homebrew_store_remove "${_label}"
+            else
+                remove_discovered_label "${_label}"
+            fi
             continue
         fi
         pendingItems+=("${_label}"$'\t'"${_disp}"$'\t'"${_inst}"$'\t'"${_nver}")
@@ -9214,86 +9231,164 @@ function queueLabel() {
 # new Homebrew function inside this block, not just the ones this comment happens to describe.
 # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
 # ==== BEGIN HOMEBREW ====
+# Overview
+#
+# Each outdated Homebrew package becomes a pseudo-label (brewcask__<token> or
+# brewformula__<name>) appended to $labelsArray during discovery, so deferrals, deadlines, the
+# dialog list, notifications and the report treat it like an Installomator label.
+#
+# State in the local plist:
+#   HomebrewQueue             array of dicts (Label, Type, Name, App, Installed, Current), one per
+#                             queued package. Rebuilt by every discovery; restored on
+#                             DiscoveryFrequency-skipped runs.
+#   HomebrewSupersededLabels  array of dicts (Label, Brew): an Installomator label that Homebrew
+#                             manages instead, and the cask that manages it.
+#   HomebrewFailures          dict of brew label -> "count|version": consecutive failed upgrades.
+# These are written with PlistBuddy only. DiscoveredLabels is read back through a tr filter that
+# deletes @ . + and /, which would corrupt names such as openssl@3 or hashicorp/tap/terraform.
+#
+# Trust boundary: brew runs as the prefix owner (or the Workbrew account), so its JSON is input
+# from another account. Every name and version is validated before root uses it in a path, a
+# PlistBuddy command, a brew argument or a receipt.
+
+HOMEBREW_TIMEOUT_UPDATE=600     # brew update
+HOMEBREW_TIMEOUT_QUERY=300      # brew outdated / brew info
+HOMEBREW_TIMEOUT_UPGRADE=1800   # one brew upgrade
+HOMEBREW_MAX_FAILURES=3         # failed upgrades of one version before AAP stops retrying it
 
 is_brew_label() {
     # True when the label is a Homebrew pseudo-label rather than an Installomator label.
     [[ "$1" == brewcask__* || "$1" == brewformula__* ]]
 }
 
-homebrew_parse_outdated_json() {
-    # Parses `brew outdated --json=v2` output without any third-party tooling. plutil reads
-    # JSON natively and PlistBuddy walks the converted plist, so this needs nothing beyond
-    # what ships with macOS - notably NOT /usr/bin/python3, which is an Xcode CLT stub on a
-    # clean managed Mac and would trigger an install prompt from a root LaunchDaemon.
-    #
-    # Real `brew outdated --json=v2` output carries "pinned_version": null on every single
-    # entry (pinned_version is only ever non-null for a pinned package). Property lists have
-    # no null type, so plutil rejects a JSON `null` value anywhere in the document - not just
-    # that one field, the WHOLE document, taking every formula and cask down with it. This was
-    # invisible in hand-written test fixtures because none of them included a null.
-    #
-    # The sed below neutralises a JSON null before handing the document to plutil. A JSON
-    # `null` value only ever appears immediately after a colon (as a key's value), and JSON has
-    # no other bareword that begins with "null" - a string value in that position is always
-    # quoted, so ": null" cannot be a false-positive match inside a string. This is deliberately
-    # narrow, not a general JSON rewriter: the fields this function actually reads - name,
-    # installed_versions[0], current_version - are never null in brew's output, so blanking out
-    # null wherever it appears (pinned_version today, potentially other fields brew adds later)
-    # cannot corrupt a value this function depends on.
-    #
-    # Usage: homebrew_parse_outdated_json "<json>" casks|formulae
-    # Output: one "name|installed_version|current_version" line per entry.
-    local json="$1"
-    local kind="$2"
-    local tmp
-    tmp=$(mktemp /private/tmp/aap_brew_XXXXXX) || return 1
+homebrew_label_type() {
+    [[ "$1" == brewcask__* ]] && print -r -- "cask" || print -r -- "formula"
+}
 
-    if ! printf '%s' "${json}" | /usr/bin/sed -E 's/:([[:space:]]*)null/:\1""/g' \
-            | /usr/bin/plutil -convert xml1 -o "${tmp}" - 2> /dev/null; then
-        rm -f "${tmp}"
+homebrew_label_name() {
+    local label="${1#brewcask__}"
+    print -r -- "${label#brewformula__}"
+}
+
+homebrew_valid_name() {
+    # Homebrew names: name, name@version, or a tap name user/tap/name. No segment may start with a
+    # dot or a dash, so ".." and option-like names ("--force") are rejected.
+    [[ ${#1} -le 200 ]] || return 1
+    [[ "$1" =~ '^[A-Za-z0-9@+_][A-Za-z0-9@+._-]*(/[A-Za-z0-9@+_][A-Za-z0-9@+._-]*){0,2}$' ]]
+}
+
+homebrew_valid_version() {
+    # Formula versions such as 3.4.1_1 and cask versions such as 2024.1,abc123. No quotes, spaces
+    # or slashes, since versions go into receipts and the report.
+    [[ ${#1} -le 128 ]] || return 1
+    [[ "$1" =~ '^[A-Za-z0-9][A-Za-z0-9._+,:~-]*$' ]]
+}
+
+homebrew_normalize_name() {
+    # Lowercases and drops "-", "_" and "." so google-chrome and googlechrome compare equal.
+    local name="${1:l}"
+    print -r -- "${name//[-_.]/}"
+}
+
+homebrew_is_ignored() {
+    # Usage: homebrew_is_ignored cask|formula "name"
+    # Matches the full name or, for a tap package (user/tap/foo), the short name foo.
+    local -a ignored_arr
+    if [[ "$1" == "cask" ]]; then
+        ignored_arr=(${=homebrew_ignored_casks_option})
+    else
+        ignored_arr=(${=homebrew_ignored_formulae_option})
+    fi
+    (( ${ignored_arr[(Ie)$2]} )) || (( ${ignored_arr[(Ie)${2:t}]} ))
+}
+
+homebrew_type_enabled() {
+    # Usage: homebrew_type_enabled cask|formula
+    if [[ "$1" == "cask" ]]; then
+        [[ "${homebrew_cask_enabled_option}" == "TRUE" ]]
+    else
+        [[ "${homebrew_formula_enabled_option}" == "TRUE" ]]
+    fi
+}
+
+homebrew_tail() {
+    # Last few lines of a brew log, on one line, for log messages and webhook error text.
+    [[ -s "$1" ]] || return 0
+    /usr/bin/tail -n 3 "$1" | /usr/bin/tr -d '\r' | /usr/bin/tr '\n' ' ' | /usr/bin/cut -c1-300
+}
+
+homebrew_forced_wrapper() {
+    # Homebrew's system-wide /etc/homebrew/brew.env can set HOMEBREW_FORCE_BREW_WRAPPER, and brew
+    # then refuses to run unless it was started through that wrapper. Workbrew sets it to its
+    # setuid /opt/workbrew/bin/brew, which checks the caller and runs Homebrew as the workbrew
+    # account. Root runs whatever this names, so the wrapper and its folder must be owned by root
+    # and writable only by root; brew.env itself is not root-owned under Workbrew.
+    # Prints the wrapper path. Returns 1 when a wrapper is forced but is not safe to run.
+    local envFile="/etc/homebrew/brew.env" line value owner mode dirOwner dirMode
+    [[ -f "${envFile}" ]] || return 0
+    line=$(/usr/bin/grep -E '^[[:space:]]*(export[[:space:]]+)?HOMEBREW_FORCE_BREW_WRAPPER=' "${envFile}" | /usr/bin/tail -n 1)
+    [[ -n "${line}" ]] || return 0
+    value="${line#*=}"
+    value="${value//[\"\']/}"
+    value="${value%%[[:space:]]*}"
+    if [[ "${value}" != /* || "${value:t}" != "brew" || ! -f "${value}" || ! -x "${value}" ]]; then
+        log_warning "Homebrew: ${envFile} forces the wrapper '${value}', which is not an executable named brew; skipping Homebrew."
         return 1
     fi
-
-    local i=0 pkg_name installed current
-    while pkg_name=$(/usr/libexec/PlistBuddy -c "Print :${kind}:${i}:name" "${tmp}" 2> /dev/null); do
-        installed=$(/usr/libexec/PlistBuddy -c "Print :${kind}:${i}:installed_versions:0" "${tmp}" 2> /dev/null)
-        current=$(/usr/libexec/PlistBuddy -c "Print :${kind}:${i}:current_version" "${tmp}" 2> /dev/null)
-        printf '%s|%s|%s\n' "${pkg_name}" "${installed}" "${current}"
-        (( i++ ))
-    done
-
-    rm -f "${tmp}"
-    return 0
+    owner=$(/usr/bin/stat -f '%Su' "${value}" 2> /dev/null)
+    mode=$(/usr/bin/stat -f '%Lp' "${value}" 2> /dev/null)
+    dirOwner=$(/usr/bin/stat -f '%Su' "${value:h}" 2> /dev/null)
+    dirMode=$(/usr/bin/stat -f '%Lp' "${value:h}" 2> /dev/null)
+    if [[ "${owner}" != "root" || "${dirOwner}" != "root" ]] \
+        || (( 8#${mode:-777} & 8#022 )) || (( 8#${dirMode:-777} & 8#022 )); then
+        log_warning "Homebrew: the forced wrapper ${value} (or its folder) is not owned by root and writable only by root; skipping Homebrew."
+        return 1
+    fi
+    print -r -- "${value}"
 }
 
 get_homebrew_binary() {
-    # Locates a usable Homebrew installation and decides which account brew runs as.
-    # Sets ${brewBinary} and ${brewBrewUser} on success, and ${brewCasksAllowed} on every path
-    # that reaches the final `return 0`.
+    # Finds the brew to run and the account it runs as. Runs once per process; later calls return
+    # the first result. Sets brewBinary, brewBrewUser, brewCasksAllowed, brewWrapperMode and
+    # brewPrefix.
     #
-    # Homebrew refuses to run as root, so AAP (a root LaunchDaemon) must drop privileges. The
-    # account it drops to is the OWNER OF THE PREFIX, not whoever happens to be at the console:
-    # running brew as a non-owner makes Homebrew rewrite permissions across the whole prefix.
+    # Homebrew refuses to run as root, so AAP drops privileges with sudo:
+    # - Workbrew (or any HOMEBREW_FORCE_BREW_WRAPPER): run the wrapper as root. It switches to the
+    #   workbrew account itself. That account never has a GUI session, so Homebrew cannot quit a
+    #   running app during a cask upgrade; brew_cask_app_is_running is what protects open apps.
+    # - Otherwise: run brew as the owner of the Homebrew repository. Running it as anyone else
+    #   makes Homebrew rewrite permissions across the prefix. The repository is found through the
+    #   resolved binary: /opt/homebrew/bin/brew -> /opt/homebrew, and /usr/local/bin/brew ->
+    #   /usr/local/Homebrew/bin/brew -> /usr/local/Homebrew. (/usr/local itself stays root-owned
+    #   on Intel Macs, so it cannot be used.)
     #
-    # The prefix owner need not be the console user for brew itself to work - `sudo -u <owner> -H
-    # brew upgrade <formula>` needs no GUI session at all. `brew upgrade --cask` is different: it
-    # uninstalls then reinstalls, and the cask's own `uninstall quit:`/`signal:`/`launchctl:`
-    # stanzas run as the brew user against THAT user's Aqua session and launchd domain. When the
-    # brew user has no GUI session, those stanzas cannot reach a copy of the app running in the
-    # console user's session - Homebrew logs a warning and replaces the bundle underneath it
-    # anyway. That loss of Homebrew's own teardown safety net is why, when the owner differs from
-    # whoever is logged in, formulae still proceed and only casks are held back via
-    # brewCasksAllowed. brew_cask_app_is_running only guards the silent background patching path
-    # (workflow_silent_patch_closed_apps); the interactive dialog-driven install has no running-
-    # app check of its own and relies entirely on Homebrew's quit stanza - which is exactly what
-    # does not work across sessions.
+    # Casks: `brew upgrade --cask` runs the cask's quit/signal/launchctl stanzas in the brew
+    # user's session. When that user is not at the console they cannot reach the console user's
+    # copy of the app, and some casks do per-user work in postinstall. So outside Workbrew, casks
+    # are managed only when the repository owner is the console user; formulae need no session.
+    if [[ "${brewBinaryChecked}" == "TRUE" ]]; then
+        [[ "${brewBinaryUsable}" == "TRUE" ]]
+        return
+    fi
+    brewBinaryChecked="TRUE"
+    brewBinaryUsable="FALSE"
     brewBinary=""
     brewBrewUser=""
-    brewCasksAllowed=""
+    brewCasksAllowed="FALSE"
+    brewWrapperMode="FALSE"
+    brewPrefix=""
 
-    local candidate=""
-    if [[ -n "${homebrew_binary_path_option}" ]]; then
-        if [[ -x "${homebrew_binary_path_option}" ]]; then
+    local wrapper candidate="" probe
+    wrapper=$(homebrew_forced_wrapper) || return 1
+    if [[ -n "${wrapper}" ]]; then
+        if [[ -n "${homebrew_binary_path_option}" && "${homebrew_binary_path_option}" != "${wrapper}" ]]; then
+            log_warning "Homebrew: ignoring HomebrewBinaryPath ${homebrew_binary_path_option}; /etc/homebrew/brew.env requires ${wrapper}."
+        fi
+        candidate="${wrapper}"
+        brewWrapperMode="TRUE"
+        log_verbose "Homebrew binary (forced wrapper): ${candidate}"
+    elif [[ -n "${homebrew_binary_path_option}" ]]; then
+        if [[ -f "${homebrew_binary_path_option}" && -x "${homebrew_binary_path_option}" ]]; then
             candidate="${homebrew_binary_path_option}"
             log_verbose "Homebrew binary (admin-specified): ${candidate}"
         else
@@ -9301,7 +9396,6 @@ get_homebrew_binary() {
             return 1
         fi
     else
-        local probe
         for probe in /opt/homebrew/bin/brew /usr/local/bin/brew; do
             if [[ -x "${probe}" ]]; then
                 candidate="${probe}"
@@ -9312,87 +9406,346 @@ get_homebrew_binary() {
     fi
 
     if [[ -z "${candidate}" ]]; then
-        log_warning "No Homebrew installation found at /opt/homebrew or /usr/local."
+        log_info "No Homebrew installation found at /opt/homebrew or /usr/local."
         return 1
     fi
 
-    # The prefix is the grandparent of the binary: /opt/homebrew/bin/brew -> /opt/homebrew
-    local prefix owner
-    prefix="${candidate:h:h}"
-    owner=$(/usr/bin/stat -f %Su "${prefix}" 2> /dev/null)
-
-    if [[ -z "${owner}" ]]; then
-        log_warning "Unable to determine the owner of the Homebrew prefix ${prefix}; skipping Homebrew."
-        return 1
-    fi
-    if [[ "${owner}" == "root" ]]; then
-        log_warning "Homebrew prefix ${prefix} is owned by root (installed under sudo); skipping Homebrew."
-        return 1
-    fi
-    if [[ "${owner}" != "${currentUserAccountName}" ]]; then
-        brewCasksAllowed="FALSE"
-        # Casks are withheld here whenever the prefix owner differs from the console user -
-        # including when there is NO console user at all (currentUserAccountName == "FALSE": the
-        # login window, a session that just ended, or a system account). That headless case is not
-        # a technical necessity the way the foreign-console-user case is: with nobody logged in, no
-        # application is running, so a cask's own quit/signal/launchctl teardown has nothing to
-        # interrupt in the first place. Casks are held back anyway as a deliberate simplification -
-        # "formulae only whenever the prefix owner is not the console user" is one rule to document
-        # and reason about, rather than one whose safety varies by who happens to be at the screen -
-        # and because some casks perform user-level work in their postinstall step that assumes a
-        # login session exists.
-        if [[ -z "${currentUserAccountName}" ]] || [[ "${currentUserAccountName}" == "FALSE" ]]; then
-            log_warning "Homebrew prefix ${prefix} is owned by '${owner}' but no user is currently logged in; formulae will be managed as '${owner}', casks will not (brew's own cask quit/signal/launchctl teardown needs a session to reach, and none exists right now)."
-        else
-            log_warning "Homebrew prefix ${prefix} is owned by '${owner}' but the console user is '${currentUserAccountName}'; formulae will be managed as '${owner}', casks will not (brew's own cask quit/signal/launchctl teardown runs in '${owner}'s session, which cannot reach a copy of the app running in the console user's session)."
-        fi
-    else
+    if [[ "${brewWrapperMode}" == "TRUE" ]]; then
+        brewBrewUser="root"
         brewCasksAllowed="TRUE"
+    else
+        local repository owner
+        repository="${candidate:A:h:h}"
+        owner=$(/usr/bin/stat -f %Su "${repository}" 2> /dev/null)
+        if [[ -z "${owner}" ]]; then
+            log_warning "Unable to determine the owner of the Homebrew repository ${repository}; skipping Homebrew."
+            return 1
+        fi
+        if [[ "${owner}" == "root" ]]; then
+            log_warning "Homebrew repository ${repository} is owned by root (installed under sudo); skipping Homebrew."
+            return 1
+        fi
+        brewBrewUser="${owner}"
+        if [[ "${owner}" == "${currentUserAccountName}" ]]; then
+            brewCasksAllowed="TRUE"
+        elif [[ -z "${currentUserAccountName}" || "${currentUserAccountName}" == "FALSE" ]]; then
+            log_info "Homebrew repository ${repository} is owned by '${owner}' and no user is logged in; formulae will be managed as '${owner}', casks will not."
+        else
+            log_warning "Homebrew repository ${repository} is owned by '${owner}' but the console user is '${currentUserAccountName}'; formulae will be managed as '${owner}', casks will not."
+        fi
+    fi
+    brewBinary="${candidate}"
+
+    local prefix
+    prefix=$(brew_capture 60 --prefix)
+    prefix="${prefix%%$'\n'*}"
+    if [[ "${prefix}" == /* && -d "${prefix}" ]]; then
+        brewPrefix="${prefix}"
+    else
+        log_warning "Homebrew: 'brew --prefix' returned no usable path; skipping Homebrew."
+        brewBinary=""
+        return 1
     fi
 
-    brewBinary="${candidate}"
-    brewBrewUser="${owner}"
-    log_verbose "Homebrew: using ${brewBinary} as user ${brewBrewUser} (casks allowed: ${brewCasksAllowed})"
+    brewBinaryUsable="TRUE"
+    log_verbose "Homebrew: using ${brewBinary} as ${brewBrewUser} (prefix ${brewPrefix}, casks allowed: ${brewCasksAllowed}, wrapper: ${brewWrapperMode})"
     return 0
 }
 
 brew_as_user() {
-    # Runs brew de-privileged with an explicit, minimal environment. NONINTERACTIVE stops brew
-    # from ever prompting (there is no TTY behind a LaunchDaemon). `sudo -H` already sets HOME
-    # correctly from the directory service (and handles a home directory containing a space,
-    # e.g. mobile/AD accounts, which a `dscl ... | awk '{print $2}'` lookup would truncate at the
-    # first space), so HOME is deliberately left for sudo to set rather than overridden here.
-    # HOMEBREW_NO_AUTO_UPDATE=1 is hardcoded (not just prefixed on the calling command) because
-    # sudo's default env_reset strips everything outside its whitelist before this env ever runs
-    # - a caller-side prefix assignment never survives the sudo call. Discovery's own `brew
-    # update` already refreshes brew's index, so suppressing auto-update here unconditionally is
-    # correct even on a run where that `brew update` failed.
+    # Runs brew with a minimal environment. sudo's env_reset drops the caller's variables, so the
+    # ones brew needs are set here: NONINTERACTIVE stops prompts (a LaunchDaemon has no TTY) and
+    # HOMEBREW_NO_AUTO_UPDATE stops every command from running `brew update` again. `sudo -H` sets
+    # HOME from the directory service, which also handles home folders containing spaces.
     /usr/bin/sudo -u "${brewBrewUser}" -H \
         /usr/bin/env \
             PATH="${brewBinary:h}:/usr/bin:/bin:/usr/sbin:/sbin" \
             NONINTERACTIVE=1 \
             HOMEBREW_NO_AUTO_UPDATE=1 \
+            HOMEBREW_NO_ENV_HINTS=1 \
         "${brewBinary}" "$@"
+}
+
+_aap_kill_process_tree() {
+    # Usage: _aap_kill_process_tree pid TERM|KILL. Children first, so none are re-parented.
+    local pid="$1" signal="$2" child
+    for child in $(/usr/bin/pgrep -P "${pid}" 2> /dev/null); do
+        _aap_kill_process_tree "${child}" "${signal}"
+    done
+    kill "-${signal}" "${pid}" 2> /dev/null
+}
+
+brew_run() {
+    # Runs brew with a time limit, so a hung `brew update` or upgrade cannot hold the run (and
+    # Homebrew's lock) until the stale-process timeout restarts AAP. Refreshes the heartbeat while
+    # it waits. Returns brew's exit status, or 124 when the limit was reached.
+    # Usage: brew_run seconds stdout_file stderr_file|- brew-arguments...   ("-" merges stderr)
+    local limit="$1" out="$2" err="$3"
+    shift 3
+    local phase="homebrew:${1}"
+    _aap_heartbeat "${phase}"
+    if [[ "${err}" == "-" ]]; then
+        brew_as_user "$@" > "${out}" 2>&1 &
+    else
+        brew_as_user "$@" > "${out}" 2> "${err}" &
+    fi
+    local pid=$! elapsed=0
+    while kill -0 "${pid}" 2> /dev/null; do
+        if (( elapsed >= limit )); then
+            log_warning "Homebrew: 'brew ${1}' did not finish within ${limit} seconds; stopping it."
+            _aap_kill_process_tree "${pid}" TERM
+            sleep 5
+            _aap_kill_process_tree "${pid}" KILL
+            wait "${pid}" 2> /dev/null
+            return 124
+        fi
+        sleep 1
+        (( elapsed++ ))
+        (( elapsed % 60 )) || _aap_heartbeat "${phase}"
+    done
+    wait "${pid}"
+}
+
+brew_capture() {
+    # Prints brew's stdout. On failure, logs the last lines of its stderr.
+    # Usage: brew_capture seconds brew-arguments...
+    local limit="$1"
+    shift
+    local out err rc
+    out=$(mktemp /private/tmp/aap_brew_XXXXXX) || return 1
+    err=$(mktemp /private/tmp/aap_brew_XXXXXX) || { rm -f "${out}"; return 1; }
+    brew_run "${limit}" "${out}" "${err}" "$@"
+    rc=$?
+    (( rc == 0 )) || log_warning "Homebrew: 'brew $*' failed (exit ${rc}): $(homebrew_tail "${err}")"
+    cat "${out}"
+    rm -f "${out}" "${err}"
+    return ${rc}
+}
+
+homebrew_parse_json() {
+    # Parses brew's JSON with JavaScript for Automation, which ships with macOS. (plutil rejects
+    # the whole document when it contains a null, and brew output has nulls in objects and
+    # arrays.) Prints one line per package, fields separated by \x1f (the ASCII unit separator):
+    # zsh treats a tab in IFS as whitespace and merges empty fields, which would shift columns
+    # when a cask has no .app. Tabs, newlines and \x1f inside values become spaces.
+    # Usage: homebrew_parse_json outdated|casks "<json>"
+    #   outdated: kind  name  installed  current  pinned(0|1)        from `brew outdated --json=v2`
+    #   casks:    token app  needs_sudo  auto_updates  latest  pinned from `brew info --cask --json=v2`
+    # needs_sudo: the cask installs a pkg or runs an installer, or its uninstall forgets package
+    # receipts or kernel extensions. Homebrew runs those steps with sudo, which has no TTY under a
+    # LaunchDaemon, so they can only work through Workbrew's wrapper.
+    local mode="$1" tmp result rc
+    tmp=$(mktemp /private/tmp/aap_brewjson_XXXXXX) || return 1
+    print -r -- "$2" > "${tmp}"
+    result=$(/usr/bin/osascript -l JavaScript - "${mode}" "${tmp}" 2> /dev/null <<'JXA'
+    function run(argv) {
+        var text = $.NSString.stringWithContentsOfFileEncodingError(argv[1], $.NSUTF8StringEncoding, null);
+        if (!text) { throw new Error("unreadable"); }
+        var data = JSON.parse(text.js), lines = [];
+        function clean(value) {
+            if (typeof value !== "string" && typeof value !== "number") { return ""; }
+            return String(value).replace(/[\t\r\n\u001f]/g, " ");
+        }
+        function flag(value) { return value ? "1" : "0"; }
+        if (argv[0] === "outdated") {
+            [["formula", data.formulae], ["cask", data.casks]].forEach(function (pair) {
+                (pair[1] || []).forEach(function (item) {
+                    var installed = item.installed_versions;
+                    if (Array.isArray(installed)) { installed = installed[installed.length - 1]; }
+                    lines.push([pair[0], clean(item.name), clean(installed), clean(item.current_version), flag(item.pinned)].join("\u001f"));
+                });
+            });
+        } else {
+            (data.casks || []).forEach(function (cask) {
+                var app = "", sudo = false;
+                (cask.artifacts || []).forEach(function (artifact) {
+                    if (!artifact) { return; }
+                    if (Array.isArray(artifact.app) && !app) {
+                        artifact.app.forEach(function (entry) {
+                            if (typeof entry === "string" && !app) { app = entry; }
+                            else if (entry && typeof entry.target === "string") { app = entry.target; }
+                        });
+                        if (typeof artifact.target === "string") { app = artifact.target; }
+                    }
+                    if (artifact.pkg || artifact.installer) { sudo = true; }
+                    (Array.isArray(artifact.uninstall) ? artifact.uninstall : []).forEach(function (step) {
+                        if (step && (step.pkgutil || step.kext)) { sudo = true; }
+                    });
+                });
+                lines.push([clean(cask.token), clean(app.split("/").pop()), flag(sudo), flag(cask.auto_updates),
+                            flag(cask.version === "latest"), flag(cask.pinned)].join("\u001f"));
+            });
+        }
+        return lines.join("\n");
+    }
+JXA
+)
+    rc=$?
+    rm -f "${tmp}"
+    (( rc == 0 )) || return 1
+    [[ -n "${result}" ]] && print -r -- "${result}"
+    return 0
+}
+
+# Local plist store. Labels are validated before they get here, so they contain no ":" (the
+# PlistBuddy key separator), quotes or spaces.
+
+_hb_plist() {
+    /usr/libexec/PlistBuddy "$@" "${appAutoPatchLocalPLIST}.plist"
+}
+
+homebrew_store_reset() {
+    # Empties the queue and the superseded list. HomebrewFailures is kept, so a version that
+    # keeps failing is not retried on every discovery. HomebrewDiscoveredPackages is the earlier
+    # format of the queue.
+    local key
+    for key in HomebrewQueue HomebrewSupersededLabels HomebrewDiscoveredPackages; do
+        _hb_plist -c "Delete :${key}" &> /dev/null
+    done
+    _hb_plist -c "Add :HomebrewQueue array" -c "Add :HomebrewSupersededLabels array" &> /dev/null
+}
+
+homebrew_store_add() {
+    # Usage: homebrew_store_add label type name app installed current
+    _hb_plist -c "Print :HomebrewQueue" &> /dev/null || _hb_plist -c "Add :HomebrewQueue array" &> /dev/null
+    local i=0
+    while _hb_plist -c "Print :HomebrewQueue:${i}" &> /dev/null; do
+        (( i++ ))
+    done
+    _hb_plist -c "Add :HomebrewQueue:${i} dict" \
+        -c "Add :HomebrewQueue:${i}:Label string $1" \
+        -c "Add :HomebrewQueue:${i}:Type string $2" \
+        -c "Add :HomebrewQueue:${i}:Name string $3" \
+        -c "Add :HomebrewQueue:${i}:App string $4" \
+        -c "Add :HomebrewQueue:${i}:Installed string $5" \
+        -c "Add :HomebrewQueue:${i}:Current string $6" &> /dev/null
+}
+
+homebrew_store_read() {
+    # Prints "label type name app installed current" per queued package, separated by \x1f.
+    local i=0 label field value line
+    while label=$(_hb_plist -c "Print :HomebrewQueue:${i}:Label" 2> /dev/null); do
+        line="${label}"
+        for field in Type Name App Installed Current; do
+            value=$(_hb_plist -c "Print :HomebrewQueue:${i}:${field}" 2> /dev/null)
+            line+=$'\x1f'"${value}"
+        done
+        print -r -- "${line}"
+        (( i++ ))
+    done
+    return 0
+}
+
+homebrew_store_has() {
+    local i=0 label
+    while label=$(_hb_plist -c "Print :HomebrewQueue:${i}:Label" 2> /dev/null); do
+        [[ "${label}" == "$1" ]] && return 0
+        (( i++ ))
+    done
+    return 1
+}
+
+homebrew_store_remove() {
+    local i=0 label
+    while label=$(_hb_plist -c "Print :HomebrewQueue:${i}:Label" 2> /dev/null); do
+        if [[ "${label}" == "$1" ]]; then
+            _hb_plist -c "Delete :HomebrewQueue:${i}" &> /dev/null
+            log_verbose "Homebrew: removed ${1} from HomebrewQueue"
+            return 0
+        fi
+        (( i++ ))
+    done
+    return 0
+}
+
+homebrew_store_add_superseded() {
+    # Usage: homebrew_store_add_superseded installomator-label brew-label
+    _hb_plist -c "Print :HomebrewSupersededLabels" &> /dev/null || _hb_plist -c "Add :HomebrewSupersededLabels array" &> /dev/null
+    local i=0
+    while _hb_plist -c "Print :HomebrewSupersededLabels:${i}" &> /dev/null; do
+        (( i++ ))
+    done
+    _hb_plist -c "Add :HomebrewSupersededLabels:${i} dict" \
+        -c "Add :HomebrewSupersededLabels:${i}:Label string $1" \
+        -c "Add :HomebrewSupersededLabels:${i}:Brew string $2" &> /dev/null
+}
+
+homebrew_store_read_superseded() {
+    # Prints "installomator-label brew-label" per entry, separated by \x1f.
+    local i=0 label brew
+    while label=$(_hb_plist -c "Print :HomebrewSupersededLabels:${i}:Label" 2> /dev/null); do
+        brew=$(_hb_plist -c "Print :HomebrewSupersededLabels:${i}:Brew" 2> /dev/null)
+        print -r -- "${label}"$'\x1f'"${brew}"
+        (( i++ ))
+    done
+    return 0
+}
+
+homebrew_failure_count() {
+    # Usage: homebrew_failure_count label version. Prints the consecutive failures for this
+    # version, or 0 when the last failure was for a different version.
+    local entry
+    entry=$(_hb_plist -c "Print :HomebrewFailures:$1" 2> /dev/null) || { print 0; return; }
+    if [[ "${entry#*|}" == "$2" && "${entry%%|*}" == <-> ]]; then
+        print -r -- "${entry%%|*}"
+    else
+        print 0
+    fi
+}
+
+homebrew_record_failure() {
+    # Usage: homebrew_record_failure label version
+    local count
+    count=$(homebrew_failure_count "$1" "$2")
+    _hb_plist -c "Print :HomebrewFailures" &> /dev/null || _hb_plist -c "Add :HomebrewFailures dict" &> /dev/null
+    _hb_plist -c "Delete :HomebrewFailures:$1" &> /dev/null
+    _hb_plist -c "Add :HomebrewFailures:$1 string $(( count + 1 ))|$2" &> /dev/null
+}
+
+homebrew_clear_failure() {
+    _hb_plist -c "Delete :HomebrewFailures:$1" &> /dev/null
+}
+
+homebrew_forget_label() {
+    # Drops a package from the queue after it was upgraded, or once it no longer needs an upgrade.
+    unset "brewQueuedLabels[$1]"
+    homebrew_store_remove "$1"
+    homebrew_clear_failure "$1"
+}
+
+homebrew_purge_report_items() {
+    # Removes every Homebrew item from the report, for when Homebrew is turned off.
+    local label _disp _inst _new
+    while IFS=$'\t' read -r label _disp _inst _new; do
+        is_brew_label "${label}" && remove_aap_report_item "${label}"
+    done < <(get_aap_report_entries)
+}
+
+homebrew_label_allowed() {
+    # True when a brew label from the report or the queue is still one AAP should install under the
+    # current settings. Used by the pending-apps dialog and Install Now, which build their list
+    # from the report rather than from discovery.
+    local label="$1" type name
+    type=$(homebrew_label_type "${label}")
+    name=$(homebrew_label_name "${label}")
+    [[ "${homebrew_enabled_option}" == "TRUE" ]] || return 1
+    homebrew_valid_name "${name}" || return 1
+    homebrew_type_enabled "${type}" || return 1
+    homebrew_is_ignored "${type}" "${name}" && return 1
+    homebrew_store_has "${label}"
 }
 
 resolve_brew_icon_path() {
     # Best-effort icon for a Homebrew package. Formulae are command-line software and get a
-    # generic SF Symbol; casks are matched against an installed application bundle so the
-    # dialog shows the real app icon.
-    #
+    # generic SF Symbol; casks use the installed app bundle when it can be found.
     # Usage: resolve_brew_icon_path cask|formula "package-name" ["App Name.app"]
-    # The third argument is the cask's .app artifact from `brew info`, when discovery has it.
-    local pkg_type="$1"
-    local pkg_name="$2"
-    local cask_app="${3:-}"
+    local pkg_type="$1" pkg_name="$2" cask_app="${3:-}" app_dir
 
     if [[ "${pkg_type}" == "formula" ]]; then
         echo "SF=terminal"
         return
     fi
-
     if [[ -n "${cask_app}" ]]; then
-        local app_dir
         for app_dir in /Applications /Applications/Utilities; do
             if [[ -d "${app_dir}/${cask_app}" ]]; then
                 echo "${app_dir}/${cask_app}"
@@ -9400,26 +9753,6 @@ resolve_brew_icon_path() {
             fi
         done
     fi
-
-    local cap_name
-    cap_name="$(echo "${pkg_name}" | awk '{print toupper(substr($0,1,1)) substr($0,2)}')"
-
-    if [[ -d "/Applications/${cap_name}.app" ]]; then
-        echo "/Applications/${cap_name}.app"
-        return
-    fi
-    if [[ -d "/Applications/${pkg_name}.app" ]]; then
-        echo "/Applications/${pkg_name}.app"
-        return
-    fi
-
-    local mdfind_result
-    mdfind_result=$(mdfind "kMDItemFSName == '${cap_name}.app' && kMDItemContentType == 'com.apple.application-bundle'" -0 2> /dev/null | tr -d '\0' | head -c 4096)
-    if [[ -n "${mdfind_result}" && -d "${mdfind_result}" ]]; then
-        echo "${mdfind_result}"
-        return
-    fi
-
     echo "SF=shippingbox.fill"
 }
 
@@ -9434,153 +9767,82 @@ resolve_label_display_name() {
     awk -F\" '/^[[:space:]]*name=/{print $2; exit}' "$(_aap_fragment_path_for_label "$label")"
 }
 
-# Homebrew pseudo-labels (and the superseded-Installomator-labels list, see
-# HomebrewSupersededLabels below) are persisted here rather than in DiscoveredLabels. main() reads
-# DiscoveredLabels back through `tr -c -d "[:alnum:][:space:][\-_]"`, which deletes @, . and +
-# - turning brewformula__openssl@3 into brewformula__openssl3 and handing `brew upgrade` a
-# package that does not exist. These four helpers use PlistBuddy exclusively, so names are
-# preserved byte for byte. They are key-parameterised so any Homebrew string array in the local
-# plist can reuse them; homebrew_clear_discovered / homebrew_record_discovered /
-# homebrew_read_discovered / homebrew_remove_discovered remain as thin wrappers over
-# HomebrewDiscoveredPackages for existing call sites.
-
-homebrew_plist_clear() {
-    local key="$1"
-    local plistFile="${appAutoPatchLocalPLIST}.plist"
-    if /usr/libexec/PlistBuddy -c "Print :${key}" "${plistFile}" &> /dev/null; then
-        /usr/libexec/PlistBuddy -c "Delete :${key}" "${plistFile}" &> /dev/null
+homebrew_register_label() {
+    # Puts a brew label in this run's queue and sets what the dialog and installer need.
+    # Usage: homebrew_register_label label type name app installed current
+    local label="$1" type="$2" name="$3" app="$4"
+    if [[ "${type}" == "cask" ]]; then
+        brewDisplayNames[$label]="${name} (Homebrew Cask)"
+    else
+        brewDisplayNames[$label]="${name} (Homebrew Formula)"
     fi
-    /usr/libexec/PlistBuddy -c "Add :${key} array" "${plistFile}" &> /dev/null
+    brewAppNames[$label]="${app}"
+    brewIconPaths[$label]=$(resolve_brew_icon_path "${type}" "${name}" "${app}")
+    AAPInstalledVersionByLabel[$label]="$5"
+    AAPVersionByLabel[$label]="$6"
+    brewQueuedLabels[$label]=1
+    labelsArray+="${label} "
 }
 
-homebrew_plist_record() {
-    local key="$1" value="$2"
-    local plistFile="${appAutoPatchLocalPLIST}.plist"
-    /usr/libexec/PlistBuddy -c "Print :${key}" "${plistFile}" &> /dev/null \
-        || /usr/libexec/PlistBuddy -c "Add :${key} array" "${plistFile}" &> /dev/null
-    /usr/libexec/PlistBuddy -c "Add :${key}: string '${value}'" "${plistFile}" &> /dev/null
-}
+homebrew_build_installomator_index() {
+    # Indexes the Installomator labels that conflict detection compares against: every app that
+    # discovery found installed and linked to a label (configArray, path -> label), plus required
+    # and converted labels. Ownership is decided from what is installed, not from what is
+    # outdated, so one tool never reinstalls what the other just updated. With IgnoredLabels set
+    # to "*", only required and optional labels count, since Installomator patches nothing else.
+    brewLabelByApp=()
+    brewLabelByName=()
+    brewLabelExact=()
+    brewAppByLabel=()
 
-homebrew_plist_read() {
-    local key="$1"
-    local plistFile="${appAutoPatchLocalPLIST}.plist"
-    [[ -f "${plistFile}" ]] || return 0
-    local i=0 entry
-    while entry=$(/usr/libexec/PlistBuddy -c "Print :${key}:${i}" "${plistFile}" 2> /dev/null); do
-        printf '%s\n' "${entry}"
-        (( i++ ))
-    done
-    return 0
-}
-
-homebrew_plist_remove() {
-    # Deletes one value by exact match. Called after a successful upgrade so a
-    # DiscoveryFrequency-skipped run never re-queues an already-patched package.
-    local key="$1" value="$2"
-    local plistFile="${appAutoPatchLocalPLIST}.plist"
-    [[ -f "${plistFile}" ]] || return 0
-
-    local i=0 entry
-    while entry=$(/usr/libexec/PlistBuddy -c "Print :${key}:${i}" "${plistFile}" 2> /dev/null); do
-        if [[ "${entry}" == "${value}" ]]; then
-            /usr/libexec/PlistBuddy -c "Delete :${key}:${i}" "${plistFile}" &> /dev/null
-            log_verbose "Removed '${value}' from ${key}"
-            return 0
+    local app_path label label_app_targetDir label_app_name key
+    for app_path label in "${(@kv)configArray}"; do
+        [[ -z "${label}" ]] && continue
+        is_brew_label "${label}" && continue
+        if [[ "${ignore_all_labels}" == "TRUE" ]] \
+            && (( ! ${requiredLabelsArray[(Ie)${label}]} )) && (( ! ${optionalLabelsArray[(Ie)${label}]} )); then
+            continue
         fi
-        (( i++ ))
+        homebrew_index_label "${label}" "${app_path:t}"
     done
-    return 0
-}
-
-homebrew_clear_discovered() { homebrew_plist_clear HomebrewDiscoveredPackages }
-homebrew_record_discovered() { homebrew_plist_record HomebrewDiscoveredPackages "$1" }
-homebrew_read_discovered() { homebrew_plist_read HomebrewDiscoveredPackages }
-homebrew_remove_discovered() { homebrew_plist_remove HomebrewDiscoveredPackages "$1" }
-
-homebrew_normalize_name() {
-    # Lowercases and drops "-", "_" and "." so google-chrome and googlechrome compare equal.
-    local name="${1:l}"
-    print -r -- "${name//[-_.]/}"
-}
-
-homebrew_cask_app_names() {
-    # Prints "token|App Name.app" for each cask given, from the .app artifact in
-    # `brew info --cask --json=v2`. Pkg-only casks print nothing. The JSON is parsed with
-    # JavaScript for Automation because it ships with macOS and, unlike the plutil route used for
-    # `brew outdated`, accepts the null values brew info emits inside arrays.
-    # Usage: homebrew_cask_app_names token [token ...]
-    (( $# )) || return 0
-    local json tmp result rc
-    json=$(brew_as_user info --cask --json=v2 "$@" 2> /dev/null) || return 1
-    [[ -n "${json}" ]] || return 1
-    tmp=$(mktemp /private/tmp/aap_brewinfo_XXXXXX) || return 1
-    print -r -- "${json}" > "${tmp}"
-    result=$(/usr/bin/osascript -l JavaScript - "${tmp}" 2> /dev/null <<'JXA'
-    function run(argv) {
-        var text = $.NSString.stringWithContentsOfFileEncodingError(argv[0], $.NSUTF8StringEncoding, null);
-        if (!text) { throw new Error("unreadable"); }
-        var data = JSON.parse(text.js), lines = [];
-        (data.casks || []).forEach(function (cask) {
-            (cask.artifacts || []).forEach(function (artifact) {
-                if (!artifact || !Array.isArray(artifact.app)) { return; }
-                var name = "";
-                artifact.app.forEach(function (entry) {
-                    if (typeof entry === "string" && !name) { name = entry; }
-                    else if (entry && typeof entry.target === "string") { name = entry.target; }
-                });
-                if (typeof artifact.target === "string") { name = artifact.target; }
-                name = name.split("/").pop();
-                if (name) { lines.push(cask.token + "|" + name); }
-            });
-        });
-        return lines.join("\n");
-    }
-JXA
-)
-    rc=$?
-    rm -f "${tmp}"
-    (( rc == 0 )) || return 1
-    [[ -n "${result}" ]] && print -r -- "${result}"
-    return 0
-}
-
-homebrew_build_conflict_index() {
-    # Indexes the Installomator labels that conflict detection compares against, by .app bundle
-    # name and by normalized label name, and the outdated casks by .app bundle name.
-    # Usage: homebrew_build_conflict_index "<parsed cask lines from homebrew_parse_outdated_json>"
-    brewInstallomatorLabelByApp=()
-    brewInstallomatorLabelByName=()
-    brewCaskAppByToken=()
-
-    local label label_app_targetDir label_app_name
     for label in ${=labelsArray} ${=requiredLabels} ${requiredLabelsArray[@]} ${convertedLabelsArray[@]}; do
         [[ -z "${label}" ]] && continue
         is_brew_label "${label}" && continue
-        [[ -z "${brewInstallomatorLabelByName[$(homebrew_normalize_name "${label}")]:-}" ]] \
-            && brewInstallomatorLabelByName[$(homebrew_normalize_name "${label}")]="${label}"
+        [[ -n "${brewLabelExact[$label]:-}" ]] && continue
         label_app_name=""
         _aap_label_app_location "${label}" 2> /dev/null
-        label_app_name="${label_app_name:t}"
-        [[ -z "${label_app_name}" || "${label_app_name}" == ".app" ]] && continue
-        [[ -z "${brewInstallomatorLabelByApp[${label_app_name:l}]:-}" ]] \
-            && brewInstallomatorLabelByApp[${label_app_name:l}]="${label}"
+        homebrew_index_label "${label}" "${label_app_name:t}"
     done
+}
 
-    local -a tokens
-    local pkg_name installed_ver current_ver token app
-    while IFS='|' read -r pkg_name installed_ver current_ver; do
-        [[ -n "${pkg_name}" ]] && tokens+=("${pkg_name}")
-    done <<< "${1}"
-    (( ${#tokens[@]} )) || return 0
+homebrew_index_label() {
+    # Usage: homebrew_index_label label "App Name.app"
+    local label="$1" app="$2" key
+    brewLabelExact[$label]=1
+    key=$(homebrew_normalize_name "${label}")
+    [[ -z "${brewLabelByName[$key]:-}" ]] && brewLabelByName[$key]="${label}"
+    [[ -z "${app}" || "${app}" == ".app" ]] && return 0
+    [[ -z "${brewLabelByApp[${app:l}]:-}" ]] && brewLabelByApp[${app:l}]="${label}"
+    [[ -z "${brewAppByLabel[$label]:-}" ]] && brewAppByLabel[$label]="${app}"
+    return 0
+}
 
-    local cask_apps
-    if ! cask_apps=$(homebrew_cask_app_names "${tokens[@]}"); then
-        log_warning "Homebrew: could not read cask app names from 'brew info'; casks are matched to Installomator labels by name only this run"
-        return 0
+homebrew_match_label() {
+    # Prints the Installomator label that manages the same software, or nothing.
+    # Usage: homebrew_match_label cask|formula "name" ["App Name.app"]
+    # Casks match by exact name, then by the .app they install (google-chrome -> googlechrome),
+    # then by name ignoring case, "-", "_" and "." (pkg casks such as microsoft-word have no .app
+    # artifact). Formulae match by exact name only.
+    local type="$1" name="$2" app="${3:-}" key
+    if [[ -n "${brewLabelExact[$name]:-}" ]]; then
+        print -r -- "${name}"
+    elif [[ "${type}" == "cask" && -n "${app}" && -n "${brewLabelByApp[${app:l}]:-}" ]]; then
+        print -r -- "${brewLabelByApp[${app:l}]}"
+    elif [[ "${type}" == "cask" ]]; then
+        key=$(homebrew_normalize_name "${name}")
+        [[ -n "${brewLabelByName[$key]:-}" ]] && print -r -- "${brewLabelByName[$key]}"
     fi
-    while IFS='|' read -r token app; do
-        [[ -n "${token}" && -n "${app}" ]] && brewCaskAppByToken[$token]="${app}"
-    done <<< "${cask_apps}"
+    return 0
 }
 
 homebrew_should_queue() {
@@ -9597,13 +9859,11 @@ homebrew_should_queue() {
     local in_installomator="$2"
     local matched_label="${3:-}"
 
-    # Exact-element membership. The substring form `[[ " $list " == *" $x "* ]]` is IFS-dependent
-    # and partial-matches (it would treat node@22 as preferred when only node is listed) - fix
-    # #254 removed that pattern from the rest of this script.
     local -a preferred_arr
     preferred_arr=(${=homebrew_preferred_packages_option})
     local in_preferred="FALSE"
     (( ${preferred_arr[(Ie)${pkg_name}]} )) && in_preferred="TRUE"
+    (( ${preferred_arr[(Ie)${pkg_name:t}]} )) && in_preferred="TRUE"
     [[ -n "${matched_label}" ]] && (( ${preferred_arr[(Ie)${matched_label}]} )) && in_preferred="TRUE"
 
     if [[ "${homebrew_priority_option}" == "HOMEBREW" ]]; then
@@ -9625,373 +9885,398 @@ homebrew_should_queue() {
     fi
 }
 
-homebrew_queue_package() {
-    # Applies the ignore list and the priority rules to one outdated package, and queues it if
-    # it survives both. Shared by the cask and formula passes.
-    #
-    # Usage: homebrew_queue_package cask|formula "name" "installed_version" "current_version"
-    # Returns 0 when the package was queued, 1 when it was skipped.
-    local pkg_type="$1" pkg_name="$2" installed_ver="$3" current_ver="$4"
-
-    local -a ignored_arr
-    if [[ "${pkg_type}" == "cask" ]]; then
-        ignored_arr=(${=homebrew_ignored_casks_option})
-    else
-        ignored_arr=(${=homebrew_ignored_formulae_option})
+homebrew_cask_unmanaged_reason() {
+    # Prints why Homebrew will not upgrade an installed cask, or nothing when it will.
+    # Usage: homebrew_cask_unmanaged_reason token
+    local token="$1"
+    if [[ "${brewCaskAutoUpdates[$token]:-0}" == "1" ]]; then
+        print -r -- "it updates itself (auto_updates)"
+    elif [[ "${brewCaskLatest[$token]:-0}" == "1" ]]; then
+        print -r -- "it has no version (version :latest)"
+    elif [[ "${brewCaskPinned[$token]:-0}" == "1" ]]; then
+        print -r -- "it is pinned"
+    elif [[ "${brewCaskNeedsSudo[$token]:-0}" == "1" && "${brewWrapperMode}" != "TRUE" ]]; then
+        print -r -- "its installer or uninstaller needs administrator rights, which brew cannot get without a terminal"
+    elif homebrew_is_ignored cask "${token}"; then
+        print -r -- "it is in HomebrewIgnoredCasks"
     fi
-    if (( ${ignored_arr[(Ie)${pkg_name}]} )); then
-        log_verbose "Homebrew: ignoring ${pkg_type} ${pkg_name}"
-        return 1
-    fi
-
-    # Union labelsArray (this run's discovery) with requiredLabelsArray and convertedLabelsArray,
-    # both populated by manage_parameter_options() long before discovery runs. Without this, a
-    # RequiredLabels/ConvertedLabels entry that discovery itself did not queue is invisible to
-    # conflict detection, and Installomator + Homebrew both install the same package (or, under
-    # HomebrewPriority=HOMEBREW, the required label is never superseded at all).
-    #
-    # Cask tokens and label names often differ (google-chrome / googlechrome, 1password /
-    # 1password8), so a cask also matches a label that installs the same .app bundle, or whose
-    # name is the same once case, "-", "_" and "." are ignored (pkg casks such as microsoft-word
-    # have no .app artifact). Formulae match by exact name only. The index is built by
-    # homebrew_build_conflict_index; the matched label is what gets superseded.
-    local -a installomator_arr
-    installomator_arr=(${=labelsArray} ${=requiredLabels} ${requiredLabelsArray[@]} ${convertedLabelsArray[@]})
-    local in_installomator="FALSE" matched_label="" match_reason="" cask_app=""
-    if (( ${installomator_arr[(Ie)${pkg_name}]} )); then
-        matched_label="${pkg_name}"
-        match_reason="same name"
-    elif [[ "${pkg_type}" == "cask" ]]; then
-        cask_app="${brewCaskAppByToken[$pkg_name]:-}"
-        if [[ -n "${cask_app}" ]] && [[ -n "${brewInstallomatorLabelByApp[${cask_app:l}]:-}" ]]; then
-            matched_label="${brewInstallomatorLabelByApp[${cask_app:l}]}"
-            match_reason="both install ${cask_app}"
-        elif [[ -n "${brewInstallomatorLabelByName[$(homebrew_normalize_name "${pkg_name}")]:-}" ]]; then
-            matched_label="${brewInstallomatorLabelByName[$(homebrew_normalize_name "${pkg_name}")]}"
-            match_reason="same normalized name"
-        fi
-    fi
-    if [[ -n "${matched_label}" ]]; then
-        in_installomator="TRUE"
-        log_verbose "Homebrew: ${pkg_type} ${pkg_name} matches Installomator label ${matched_label} (${match_reason})"
-    fi
-
-    local decision
-    decision=$(homebrew_should_queue "${pkg_name}" "${in_installomator}" "${matched_label}")
-    if [[ "${decision}" == "SKIP" ]]; then
-        log_notice "Homebrew: skipping ${pkg_type} ${pkg_name} (Installomator label ${matched_label} is preferred for this package)"
-        return 1
-    fi
-    if [[ "${decision}" == "QUEUE_SUPERSEDE" ]] && [[ "${in_installomator}" == "TRUE" ]]; then
-        brewSupersedingLabels+="${matched_label} "
-        homebrew_plist_record HomebrewSupersededLabels "${matched_label}"
-    fi
-
-    local brew_label display_suffix
-    if [[ "${pkg_type}" == "cask" ]]; then
-        brew_label="brewcask__${pkg_name}"
-        display_suffix="Homebrew Cask"
-    else
-        brew_label="brewformula__${pkg_name}"
-        display_suffix="Homebrew Formula"
-    fi
-
-    log_notice "Homebrew: queuing ${pkg_type} ${pkg_name} (${installed_ver} -> ${current_ver})"
-    brewDisplayNames[$brew_label]="${pkg_name} (${display_suffix})"
-    brewIconPaths[$brew_label]=$(resolve_brew_icon_path "${pkg_type}" "${pkg_name}" "${cask_app:-${brewCaskAppByToken[$pkg_name]:-}}")
-    AAPVersionByLabel[$brew_label]="${current_ver}"
-    AAPInstalledVersionByLabel[$brew_label]="${installed_ver}"
-    homebrew_record_discovered "${brew_label}"
-    write_aap_report_item "${brew_label}" "${brewDisplayNames[$brew_label]}" "${installed_ver}" "${current_ver}"
-    labelsArray+="${brew_label} "
     return 0
+}
+
+homebrew_supersede() {
+    # Records that Homebrew manages an Installomator label's app instead.
+    # Usage: homebrew_supersede installomator-label brew-label
+    [[ -n "${brewSupersededBy[$1]:-}" ]] && return 0
+    brewSupersededBy[$1]="$2"
+    homebrew_store_add_superseded "$1" "$2"
+    log_notice "Homebrew: ${2} manages the app for Installomator label ${1}"
 }
 
 homebrew_discovery() {
     # Discovers outdated Homebrew packages and queues them as pseudo-labels. Called from main()
-    # after Installomator discovery, so labelsArray is populated and conflict detection is valid.
+    # after Installomator discovery, so configArray and labelsArray are populated. Every return
+    # path leaves the persisted queue matching this run, so nothing stale is restored later.
+    brewQueuedLabels=()
+    brewSupersededBy=()
     if [[ "${homebrew_enabled_option}" != "TRUE" ]]; then
         log_info "Homebrew management disabled"
+        homebrew_store_reset
         return 0
     fi
     if [[ "${homebrew_cask_enabled_option}" != "TRUE" ]] && [[ "${homebrew_formula_enabled_option}" != "TRUE" ]]; then
         log_info "Homebrew cask and formula management both disabled"
-        # Nothing is queued this run - purge any queue persisted by an earlier run's discovery so
-        # a later DiscoveryFrequency-skipped run has nothing stale left to restore.
-        homebrew_clear_discovered
+        homebrew_store_reset
         return 0
     fi
     if ! get_homebrew_binary; then
-        log_warning "Homebrew binary unusable - skipping Homebrew discovery"
+        log_info "Homebrew is not available - skipping Homebrew discovery"
+        homebrew_store_reset
         return 0
     fi
-
-    # Formulae disabled by config AND casks blocked by prefix ownership (brewCasksAllowed set by
-    # get_homebrew_binary above) leaves nothing this run could possibly queue - same reasoning as
-    # the "both disabled" early return above, just discovered one step later. Returning here skips
-    # a pointless `brew update` + `brew outdated` round trip.
     if [[ "${homebrew_formula_enabled_option}" != "TRUE" ]] && [[ "${brewCasksAllowed}" != "TRUE" ]]; then
-        log_info "Homebrew formula management disabled and casks are not allowed for prefix owner '${brewBrewUser}' (not the console user) - nothing to discover"
-        # Same reasoning as the "both disabled" early return above: purge any persisted queue so
-        # it is not restored stale on a later DiscoveryFrequency-skipped run.
-        homebrew_clear_discovered
+        log_info "Homebrew formula management disabled and casks are not allowed for '${brewBrewUser}' - nothing to discover"
+        homebrew_store_reset
         return 0
     fi
 
     log_notice "**** Homebrew Discovery ****"
-
-    # Mirror the Installomator discovery window: without this the dialog sits on whatever text
-    # the last Installomator label left behind while `brew update`/`brew outdated` run, which can
-    # take a while on a queue of dozens of packages and looks hung. Same guard PgetAppVersion uses
-    # for its per-app "Analyzing" update, so nothing is written when there is no discover window.
     if [ ${InteractiveModeOption} -gt 1 ]; then
         swiftDialogUpdate "progresstext: ${display_string_discovery_progress} ..."
     fi
 
-    # `brew outdated` does NOT trigger Homebrew's auto-update, so without this it reports against
-    # whatever formula data was last fetched. Non-fatal: stale results beat a failed run.
-    if ! brew_as_user update --quiet > /dev/null 2>&1; then
+    # `brew outdated` does not update Homebrew's package data itself. Stale data beats no run.
+    if ! brew_run ${HOMEBREW_TIMEOUT_UPDATE} /dev/null /dev/null update --quiet; then
         log_warning "brew update failed; continuing with possibly stale package data"
     fi
 
-    local brew_outdated_json
-    brew_outdated_json=$(brew_as_user outdated --json=v2 2> /dev/null)
-    local brew_exit_code=$?
-    if [[ ${brew_exit_code} -ne 0 ]] || [[ -z "${brew_outdated_json}" ]]; then
-        log_error "brew outdated failed (exit code: ${brew_exit_code}) - skipping Homebrew discovery"
+    local outdated_json outdated_lines
+    if ! outdated_json=$(brew_capture ${HOMEBREW_TIMEOUT_QUERY} outdated --json=v2) || [[ -z "${outdated_json}" ]]; then
+        log_error "brew outdated failed - skipping Homebrew discovery"
+        homebrew_store_reset
         return 0
     fi
+    if ! outdated_lines=$(homebrew_parse_json outdated "${outdated_json}"); then
+        log_error "Homebrew: could not parse 'brew outdated --json=v2' output - skipping Homebrew discovery"
+        homebrew_store_reset
+        return 1
+    fi
 
-    homebrew_clear_discovered
-    homebrew_plist_clear HomebrewSupersededLabels
+    homebrew_store_reset
+    homebrew_build_installomator_index
 
-    local queued_casks=0 queued_formulae=0
-    local pkg_name installed_ver current_ver
+    local kind name installed current pinned token app sudo auto latest cask_pinned line
+    brewStillOutdated=()
+    brewOutdatedCurrent=()
+    brewOutdatedChecked="TRUE"
+    brewOutdatedKnown="TRUE"
+    while IFS=$'\x1f' read -r kind name installed current pinned; do
+        homebrew_valid_name "${name}" || continue
+        brewStillOutdated[brew${kind}__${name}]=1
+        brewOutdatedCurrent[brew${kind}__${name}]="${current}"
+    done <<< "${outdated_lines}"
 
-    # Each parse is captured into a variable BEFORE the while-loop consumes it, and its exit
-    # status is checked explicitly. Piping straight into `done <<< "$(...)"` (the previous
-    # shape of this code) discards the command substitution's exit status entirely - a total
-    # plutil/parse failure and "brew genuinely reports nothing outdated" both then produce an
-    # empty loop body and look identical: "queued 0 cask(s), 0 formula(e)" logged at NOTICE as
-    # if it were a healthy no-op. That is exactly how the null-plutil defect above went
-    # undetected on a live run with 72 outdated formulae and 5 outdated casks: discovery never
-    # logged an error, it just silently queued nothing. Treat a parse failure as fatal to this
-    # run's discovery instead - log it at ERROR, name which package type failed, and abort
-    # rather than falling through to the "complete" log line below.
-    local casks_parsed formulae_parsed
-
+    # Casks: read every installed cask's .app and install steps in one call, then decide which
+    # Installomator labels Homebrew manages, whether or not anything is outdated right now.
+    local casks_ok="FALSE"
+    brewCaskApp=()
+    brewCaskNeedsSudo=()
+    brewCaskAutoUpdates=()
+    brewCaskLatest=()
+    brewCaskPinned=()
     if [[ "${homebrew_cask_enabled_option}" == "TRUE" ]] && [[ "${brewCasksAllowed}" == "TRUE" ]]; then
-        if ! casks_parsed=$(homebrew_parse_outdated_json "${brew_outdated_json}" casks); then
-            log_error "Homebrew: failed to parse 'brew outdated --json=v2' output for casks - aborting Homebrew discovery (this is a parse failure, not brew reporting zero outdated casks)"
-            return 1
+        local casks_json cask_lines
+        if casks_json=$(brew_capture ${HOMEBREW_TIMEOUT_QUERY} info --installed --cask --json=v2) \
+            && cask_lines=$(homebrew_parse_json casks "${casks_json}"); then
+            casks_ok="TRUE"
+            while IFS=$'\x1f' read -r token app sudo auto latest cask_pinned; do
+                [[ -z "${token}" ]] && continue
+                homebrew_valid_name "${token}" || continue
+                brewCaskApp[$token]="${app}"
+                brewCaskNeedsSudo[$token]="${sudo}"
+                brewCaskAutoUpdates[$token]="${auto}"
+                brewCaskLatest[$token]="${latest}"
+                brewCaskPinned[$token]="${cask_pinned}"
+            done <<< "${cask_lines}"
+        else
+            log_warning "Homebrew: could not read installed casks; casks are skipped this run"
         fi
-        homebrew_build_conflict_index "${casks_parsed}"
-        # Cask-pass icon, set once rather than per-package (resolving a real app icon per package
-        # here would mean an extra mdfind for every outdated cask just to paint a progress window).
-        # Comma-free per the same fix as resolve_brew_icon_path - see Bug 1.
-        [ ${InteractiveModeOption} -gt 1 ] && swiftDialogUpdate "icon: SF=shippingbox.fill"
-        while IFS='|' read -r pkg_name installed_ver current_ver; do
-            [[ -z "${pkg_name}" ]] && continue
-            if [ ${InteractiveModeOption} -gt 1 ]; then
-                swiftDialogUpdate "message: ${display_string_discovery_action_message} ${pkg_name} (${installed_ver})"
-            fi
-            homebrew_queue_package cask "${pkg_name}" "${installed_ver}" "${current_ver}" && (( queued_casks++ ))
-        done <<< "${casks_parsed}"
     elif [[ "${homebrew_cask_enabled_option}" == "TRUE" ]]; then
-        log_info "Homebrew: skipping cask discovery - prefix owner '${brewBrewUser}' is not the console user"
+        log_info "Homebrew: skipping casks - '${brewBrewUser}' is not the console user"
     fi
 
-    if [[ "${homebrew_formula_enabled_option}" == "TRUE" ]]; then
-        if ! formulae_parsed=$(homebrew_parse_outdated_json "${brew_outdated_json}" formulae); then
-            log_error "Homebrew: failed to parse 'brew outdated --json=v2' output for formulae - aborting Homebrew discovery (this is a parse failure, not brew reporting zero outdated formulae)"
-            return 1
-        fi
-        # Formula-pass icon - distinguishes this pass from the cask pass above without adding any
-        # new dialog text (see the comment on the cask pass icon update).
-        [ ${InteractiveModeOption} -gt 1 ] && swiftDialogUpdate "icon: SF=terminal"
-        while IFS='|' read -r pkg_name installed_ver current_ver; do
-            [[ -z "${pkg_name}" ]] && continue
-            if [ ${InteractiveModeOption} -gt 1 ]; then
-                swiftDialogUpdate "message: ${display_string_discovery_action_message} ${pkg_name} (${installed_ver})"
+    # Superseding: an Installomator label whose app Homebrew installed and will upgrade. A cask
+    # Homebrew will not upgrade (auto_updates, :latest, pinned, needs sudo, ignored) never
+    # supersedes, so Installomator keeps patching that app.
+    local matched decision reason
+    if [[ "${casks_ok}" == "TRUE" ]]; then
+        for token in "${(@k)brewCaskApp}"; do
+            matched=$(homebrew_match_label cask "${token}" "${brewCaskApp[$token]}")
+            [[ -z "${matched}" ]] && continue
+            reason=$(homebrew_cask_unmanaged_reason "${token}")
+            if [[ -n "${reason}" ]]; then
+                log_verbose "Homebrew: cask ${token} matches ${matched}, but Installomator keeps it because ${reason}"
+                continue
             fi
-            homebrew_queue_package formula "${pkg_name}" "${installed_ver}" "${current_ver}" && (( queued_formulae++ ))
-        done <<< "${formulae_parsed}"
+            if [[ -n "${brewOutdatedCurrent[brewcask__${token}]:-}" ]] \
+                && (( $(homebrew_failure_count "brewcask__${token}" "${brewOutdatedCurrent[brewcask__${token}]}") >= HOMEBREW_MAX_FAILURES )); then
+                log_verbose "Homebrew: cask ${token} keeps failing to upgrade; Installomator keeps ${matched}"
+                continue
+            fi
+            decision=$(homebrew_should_queue "${token}" TRUE "${matched}")
+            [[ "${decision}" == "QUEUE_SUPERSEDE" ]] && homebrew_supersede "${matched}" "brewcask__${token}"
+        done
     fi
+
+    local queued_casks=0 queued_formulae=0 label failures
+    while IFS=$'\x1f' read -r kind name installed current pinned; do
+        [[ -z "${name}" ]] && continue
+        if ! homebrew_valid_name "${name}"; then
+            log_warning "Homebrew: ignoring a package with an unexpected name: ${(q)name}"
+            continue
+        fi
+        if ! homebrew_valid_version "${installed}" || ! homebrew_valid_version "${current}"; then
+            log_warning "Homebrew: ignoring ${kind} ${name}: unexpected version '${(q)installed}' -> '${(q)current}'"
+            continue
+        fi
+        label="brew${kind}__${name}"
+        if [[ "${kind}" == "cask" ]]; then
+            [[ "${casks_ok}" == "TRUE" ]] || continue
+        else
+            [[ "${homebrew_formula_enabled_option}" == "TRUE" ]] || continue
+        fi
+        if [[ "${pinned}" == "1" ]]; then
+            log_info "Homebrew: skipping ${kind} ${name} (pinned)"
+            continue
+        fi
+        if [[ "${installed}" == "${current}" || "${current}" == "latest" || "${installed}" == "latest" ]]; then
+            log_verbose "Homebrew: skipping ${kind} ${name} (${installed} -> ${current} is not a version change)"
+            continue
+        fi
+        if homebrew_is_ignored "${kind}" "${name}"; then
+            log_verbose "Homebrew: ignoring ${kind} ${name}"
+            continue
+        fi
+        app=""
+        if [[ "${kind}" == "cask" ]]; then
+            reason=$(homebrew_cask_unmanaged_reason "${name}")
+            if [[ -n "${reason}" ]]; then
+                log_info "Homebrew: skipping cask ${name} because ${reason}"
+                continue
+            fi
+            app="${brewCaskApp[$name]:-}"
+        fi
+        failures=$(homebrew_failure_count "${label}" "${current}")
+        if (( failures >= HOMEBREW_MAX_FAILURES )); then
+            log_warning "Homebrew: skipping ${kind} ${name} ${current}; it failed to upgrade ${failures} times. AAP tries again when a newer version is available."
+            continue
+        fi
+
+        matched=$(homebrew_match_label "${kind}" "${name}" "${app}")
+        if [[ -n "${matched}" ]]; then
+            decision=$(homebrew_should_queue "${name}" TRUE "${matched}")
+        else
+            decision=$(homebrew_should_queue "${name}" FALSE)
+        fi
+        if [[ "${decision}" == "SKIP" ]]; then
+            log_notice "Homebrew: skipping ${kind} ${name} (Installomator label ${matched} is preferred for this package)"
+            continue
+        fi
+        [[ "${decision}" == "QUEUE_SUPERSEDE" && -n "${matched}" ]] && homebrew_supersede "${matched}" "${label}"
+        # A pkg cask has no .app artifact; the matched label knows which app it installs.
+        [[ -z "${app}" && -n "${matched}" ]] && app="${brewAppByLabel[$matched]:-}"
+
+        if [ ${InteractiveModeOption} -gt 1 ]; then
+            swiftDialogUpdate "message: ${display_string_discovery_action_message} ${name} (${installed})"
+        fi
+        log_notice "Homebrew: queuing ${kind} ${name} (${installed} -> ${current})"
+        homebrew_register_label "${label}" "${kind}" "${name}" "${app}" "${installed}" "${current}"
+        homebrew_store_add "${label}" "${kind}" "${name}" "${app}" "${installed}" "${current}"
+        write_aap_report_item "${label}" "${brewDisplayNames[$label]}" "${installed}" "${current}"
+        if [[ "${kind}" == "cask" ]]; then
+            (( queued_casks++ ))
+        else
+            (( queued_formulae++ ))
+        fi
+    done <<< "${outdated_lines}"
 
     log_notice "Homebrew discovery complete - queued ${queued_casks} cask(s), ${queued_formulae} formula(e)"
     return 0
 }
 
 homebrew_restore_queue() {
-    # On DiscoveryFrequency-skipped runs the in-memory maps are empty. Rebuild them from
-    # HomebrewDiscoveredPackages. Version data restores separately from the report PLIST, which
-    # main() already reads for Installomator labels.
-    [[ "${homebrew_enabled_option}" != "TRUE" ]] && return 0
+    # DiscoveryFrequency-skipped runs: rebuild this run's queue from HomebrewQueue, checking each
+    # package against the current settings, and re-apply only the superseded labels whose cask is
+    # still installed and still upgradable by Homebrew.
+    brewQueuedLabels=()
+    brewSupersededBy=()
+    if [[ "${homebrew_enabled_option}" != "TRUE" ]]; then
+        homebrew_purge_report_items
+        homebrew_store_reset
+        return 0
+    fi
+    if ! get_homebrew_binary; then
+        # Keep the persisted queue for a later run, but offer nothing now and supersede nothing,
+        # so Installomator patches any app Homebrew cannot patch this run.
+        log_warning "Homebrew is not available this run; queued Homebrew packages are kept for the next run"
+        return 0
+    fi
 
-    # A DiscoveryFrequency-skipped run never calls homebrew_discovery, so get_homebrew_binary -
-    # the only place brewCasksAllowed is set - never ran in this process. Without this,
-    # brewCasksAllowed would still be its startup-empty value below, and every restored
-    # brewcask__* entry would be judged against that instead of the prefix owner's actual,
-    # current standing.
-    [[ -z "${brewCasksAllowed}" ]] && get_homebrew_binary
-
-    local brew_label pkg_name pkg_type display_suffix restored=0 dropped=0
-    while IFS= read -r brew_label; do
-        [[ -z "${brew_label}" ]] && continue
-        if [[ "${brew_label}" == brewcask__* ]]; then
-            if [[ "${brewCasksAllowed}" != "TRUE" ]]; then
-                # Casks are not (or no longer) allowed for this prefix owner. Restoring the entry
-                # anyway would show it as pending in the dialog, have the user approve it, and
-                # only then fail in brew_install_package - which counts as an install error and
-                # skips remove_aap_report_item, so appsUpToDate() trips a false webhook failure
-                # alert on every skipped run until the next full discovery. Scrub it now instead
-                # so the queue self-heals in one run.
-                homebrew_remove_discovered "${brew_label}"
-                remove_aap_report_item "${brew_label}"
-                (( dropped++ ))
-                continue
-            fi
-            pkg_name="${brew_label#brewcask__}"; pkg_type="cask";    display_suffix="Homebrew Cask"
-        else
-            pkg_name="${brew_label#brewformula__}"; pkg_type="formula"; display_suffix="Homebrew Formula"
+    # Read the whole store first: the loop removes entries, which shifts the indexes that
+    # homebrew_store_read walks.
+    local records label type name app installed current restored=0 dropped=0
+    records=$(homebrew_store_read)
+    while IFS=$'\x1f' read -r label type name app installed current; do
+        [[ -z "${label}" ]] && continue
+        if ! homebrew_valid_name "${name}" || [[ "${label}" != "brew${type}__${name}" ]]; then
+            homebrew_store_remove "${label}"
+            (( dropped++ ))
+            continue
         fi
-        brewDisplayNames[$brew_label]="${pkg_name} (${display_suffix})"
-        brewIconPaths[$brew_label]=$(resolve_brew_icon_path "${pkg_type}" "${pkg_name}")
-        labelsArray+="${brew_label} "
+        if ! homebrew_type_enabled "${type}" || homebrew_is_ignored "${type}" "${name}" \
+            || { [[ "${type}" == "cask" ]] && [[ "${brewCasksAllowed}" != "TRUE" ]]; }; then
+            log_info "Homebrew: dropping ${label} from the queue (no longer allowed by the current settings)"
+            homebrew_store_remove "${label}"
+            remove_aap_report_item "${label}"
+            (( dropped++ ))
+            continue
+        fi
+        homebrew_register_label "${label}" "${type}" "${name}" "${app}" "${installed}" "${current}"
         (( restored++ ))
-    done <<< "$(homebrew_read_discovered)"
+    done <<< "${records}"
 
-    (( dropped > 0 )) && log_warning "Homebrew: dropped ${dropped} previously-queued cask(s) from the restored queue - casks are not allowed for the current prefix owner"
+    local superseded brew token
+    records=$(homebrew_store_read_superseded)
+    while IFS=$'\x1f' read -r superseded brew; do
+        [[ -z "${superseded}" || -z "${brew}" ]] && continue
+        [[ "${brew}" == brewcask__* ]] || { brewSupersededBy[$superseded]="${brew}"; continue; }
+        token=$(homebrew_label_name "${brew}")
+        homebrew_valid_name "${token}" || continue
+        homebrew_type_enabled cask || continue
+        [[ "${brewCasksAllowed}" == "TRUE" ]] || continue
+        homebrew_is_ignored cask "${token}" && continue
+        [[ -d "${brewPrefix}/Caskroom/${token}" ]] || continue
+        brewSupersededBy[$superseded]="${brew}"
+    done <<< "${records}"
 
-    # brewSupersedingLabels (the Installomator labels a prior discovery decided Homebrew should
-    # replace) is only ever populated in-memory by homebrew_queue_package, so a skipped run starts
-    # with it empty. Rebuild it from HomebrewSupersededLabels so homebrew_drop_superseded_labels
-    # has the same view here that discovery had when it made the decision.
-    local _sup
-    while IFS= read -r _sup; do
-        [[ -z "${_sup}" ]] && continue
-        brewSupersedingLabels+="${_sup} "
-    done < <(homebrew_plist_read HomebrewSupersededLabels)
-
+    (( dropped > 0 )) && log_info "Homebrew: dropped ${dropped} package(s) from the restored queue"
     (( restored > 0 )) && log_info "Restored ${restored} Homebrew package(s) from the persisted queue"
     return 0
 }
 
-brew_install_package() {
-    # Upgrades a single Homebrew package identified by its pseudo-label.
-    # Returns brew's own exit status.
-    local brew_label="$1"
-    local is_cask="FALSE"
-    local package_name
-    local brew_exit
-
-    if [[ "${brew_label}" == brewcask__* ]]; then
-        is_cask="TRUE"
-        package_name="${brew_label#brewcask__}"
-    else
-        package_name="${brew_label#brewformula__}"
-    fi
-
-    # A DiscoveryFrequency-skipped run never called get_homebrew_binary during discovery. Whenever
-    # brewBinary is non-empty, get_homebrew_binary has already run (either here or during this
-    # run's own discovery) and set brewCasksAllowed alongside it - so the check just below always
-    # sees a value that matches the current prefix owner, never a stale one from an earlier run.
-    if [[ -z "${brewBinary}" ]]; then
-        if ! get_homebrew_binary; then
-            log_error "Homebrew binary unavailable; cannot upgrade ${package_name}"
-            return 1
-        fi
-    fi
-
-    # Defensive: homebrew_discovery already withholds casks when the prefix owner is not the
-    # console user, but homebrew_restore_queue repopulates the queue from the persisted plist on a
-    # DiscoveryFrequency-skipped run - a cask queued while the owner WAS at the console could
-    # otherwise still reach here on a later run where they are not. Refuse it rather than upgrade
-    # an application bundle that may be interacting with someone else's GUI session.
-    if [[ "${is_cask}" == "TRUE" ]] && [[ "${brewCasksAllowed}" != "TRUE" ]]; then
-        log_error "Homebrew cask ${package_name} withheld: prefix owner '${brewBrewUser}' is not the console user; casks are not managed in this configuration."
-        return 1
-    fi
-
-    # ${pipestatus[1]} must be captured immediately after the pipe, still inside this branch:
-    # zsh treats the enclosing if/fi as a compound command and collapses pipestatus to that
-    # command's own single exit status once the fi closes, so reading it after the if/else
-    # (as opposed to inside each branch) would silently discard brew's real exit code.
-    if [[ "${is_cask}" == "TRUE" ]]; then
-        log_install "Homebrew upgrading ${package_name} (cask)"
-        # HOMEBREW_NO_AUTO_UPDATE is set inside brew_as_user's own env list - a prefix assignment
-        # here would never survive sudo's env_reset, so it is not repeated on this call.
-        brew_as_user upgrade --cask "${package_name}" 2>&1 | tee -a "${appAutoPatchLog}"
-        brew_exit=${pipestatus[1]}
-    else
-        log_install "Homebrew upgrading ${package_name} (formula)"
-        brew_as_user upgrade "${package_name}" 2>&1 | tee -a "${appAutoPatchLog}"
-        brew_exit=${pipestatus[1]}
-    fi
-    return ${brew_exit}
+homebrew_refresh_outdated() {
+    # Fetches the current outdated list once per run, so an install step can skip a package that
+    # was upgraded or removed outside AAP since discovery.
+    [[ "${brewOutdatedChecked}" == "TRUE" ]] && return 0
+    brewOutdatedChecked="TRUE"
+    brewOutdatedKnown="FALSE"
+    brewStillOutdated=()
+    get_homebrew_binary || return 0
+    local json lines kind name installed current pinned
+    json=$(brew_capture ${HOMEBREW_TIMEOUT_QUERY} outdated --json=v2) || return 0
+    lines=$(homebrew_parse_json outdated "${json}") || return 0
+    while IFS=$'\x1f' read -r kind name installed current pinned; do
+        homebrew_valid_name "${name}" && brewStillOutdated[brew${kind}__${name}]=1
+    done <<< "${lines}"
+    brewOutdatedKnown="TRUE"
 }
 
 brew_cask_app_is_running() {
-    # True when a cask pseudo-label maps to an application bundle that is currently running.
-    # Used to keep a silent background upgrade from replacing an app underneath the user; those
-    # packages are left queued for the interactive dialog instead.
-    # Formulae, and casks whose icon fell back to an SF Symbol, always return false.
-    local brew_label="$1"
-    [[ "${brew_label}" == brewcask__* ]] || return 1
+    # True when a queued cask's application is running, or when AAP cannot tell which application
+    # the cask installs. A cask upgrade replaces the bundle, and under Workbrew (or with another
+    # account's prefix) Homebrew cannot quit the app first, so AAP never upgrades an open app.
+    local label="$1" app path="" dir exe processes
+    [[ "${label}" == brewcask__* ]] || return 1
+    app="${brewAppNames[$label]:-}"
+    if [[ -z "${app}" ]]; then
+        log_warning "Homebrew: cannot tell which app ${label} installs; treating it as open"
+        return 0
+    fi
+    # Match in zsh rather than piping to grep: grep's own command line contains the pattern.
+    processes=$(/bin/ps -axo command= 2> /dev/null)
+    [[ "${processes}" == *"/${app}/Contents/MacOS/"* ]] && return 0
+    for dir in /Applications /Applications/Utilities; do
+        [[ -d "${dir}/${app}" ]] && { path="${dir}/${app}"; break; }
+    done
+    [[ -z "${path}" ]] && return 1
+    exe=$(/usr/bin/defaults read "${path}/Contents/Info.plist" CFBundleExecutable 2> /dev/null)
+    [[ -n "${exe}" ]] && /usr/bin/pgrep -x -- "${exe}" > /dev/null 2>&1
+}
 
-    local icon="${brewIconPaths[$brew_label]:-}"
-    [[ "${icon}" == /*.app ]] || return 1
-    [[ -d "${icon}" ]] || return 1
+brew_install_package() {
+    # Upgrades one queued Homebrew package.
+    # Returns 0 upgraded, 1 failed (reason in brewFailureText), 2 nothing to do (already current,
+    # no longer installed, or no longer allowed - drop it), 3 its app is open (keep it queued).
+    local label="$1" type name rc log_file
+    type=$(homebrew_label_type "${label}")
+    name=$(homebrew_label_name "${label}")
+    unset "brewFailureText[$label]"
 
-    # ${icon:t:r} is the bundle basename, which equals the running process name only when
-    # CFBundleExecutable happens to match the bundle name - false for many Electron/Java casks
-    # (e.g. "Visual Studio Code.app" runs as "Code" or "Electron"). Read the real executable name
-    # from Info.plist first, and fall back to the basename if that lookup fails.
-    local app_process
-    app_process=$(/usr/bin/defaults read "${icon}/Contents/Info.plist" CFBundleExecutable 2>/dev/null)
-    [[ -z "${app_process}" ]] && app_process="${icon:t:r}"
+    # Checked first: when brew is unavailable the restored queue is left empty on purpose, and
+    # the package must stay queued rather than be dropped as "no longer queued".
+    if ! get_homebrew_binary; then
+        brewFailureText[$label]="Homebrew is not available"
+        return 1
+    fi
+    if [[ -z "${brewQueuedLabels[$label]:-}" ]] || ! homebrew_valid_name "${name}"; then
+        log_info "Homebrew: ${label} is no longer queued under the current settings; skipping it"
+        return 2
+    fi
+    if [[ "${type}" == "cask" && "${brewCasksAllowed}" != "TRUE" ]]; then
+        log_info "Homebrew: casks are not managed for '${brewBrewUser}'; skipping ${name}"
+        return 2
+    fi
 
-    /usr/bin/pgrep -x "${app_process}" > /dev/null 2>&1 && return 0
-    /usr/bin/pgrep -f "${icon}/Contents/MacOS/" > /dev/null 2>&1
+    homebrew_refresh_outdated
+    if [[ "${brewOutdatedKnown}" == "TRUE" && -z "${brewStillOutdated[$label]:-}" ]]; then
+        log_info "Homebrew: ${type} ${name} is up to date or no longer installed; removing it from the queue"
+        homebrew_forget_label "${label}"
+        return 2
+    fi
+    if brew_cask_app_is_running "${label}"; then
+        log_info "Homebrew: ${name} is open; leaving it queued until it is closed"
+        return 3
+    fi
+
+    log_file=$(mktemp /private/tmp/aap_brew_XXXXXX) || return 1
+    log_install "Homebrew upgrading ${name} (${type})"
+    if [[ "${type}" == "cask" ]]; then
+        brew_run ${HOMEBREW_TIMEOUT_UPGRADE} "${log_file}" - upgrade --cask "${name}"
+    else
+        brew_run ${HOMEBREW_TIMEOUT_UPGRADE} "${log_file}" - upgrade "${name}"
+    fi
+    rc=$?
+    cat "${log_file}" >> "${appAutoPatchLog}"
+    if (( rc == 0 )); then
+        homebrew_forget_label "${label}"
+        rm -f "${log_file}"
+        return 0
+    fi
+    brewFailureText[$label]="$(homebrew_tail "${log_file}")"
+    (( rc == 124 )) && brewFailureText[$label]="timed out after ${HOMEBREW_TIMEOUT_UPGRADE} seconds"
+    rm -f "${log_file}"
+    homebrew_record_failure "${label}" "${AAPVersionByLabel[$label]:-}"
+    return 1
 }
 
 homebrew_drop_superseded_labels() {
-    # Removes every Installomator label that homebrew_queue_package recorded in
-    # brewSupersedingLabels (HomebrewPriority=HOMEBREW, package present under both managers) from
-    # the global $labelsArray, and also scrubs it from the persisted report and DiscoveredLabels.
-    #
-    # brewSupersedingLabels itself is only ever populated in-memory by homebrew_queue_package
-    # during discovery, so on a DiscoveryFrequency-skipped run it would start empty - but
-    # homebrew_restore_queue rebuilds it from the persisted HomebrewSupersededLabels key before
-    # main() reaches this call, so a skipped run has the same view a discovery run had.
-    #
-    # Scrubbing DiscoveredLabels matters beyond tidiness too: main() unconditionally re-adds
-    # RequiredLabels/ConvertedLabels config entries to labelsArray on every run (independent of
-    # DiscoveredLabels), so if a superseded label were still sitting in either RequiredLabels'
-    # persisted plist entry or DiscoveredLabels from a prior run, it would install a second time
-    # alongside its Homebrew replacement. Removing it from DiscoveredLabels here, at the moment
-    # it is superseded, keeps a skipped run from re-queuing it via that channel. A full discovery
-    # re-adds it if the admin flips HomebrewPriority back to INSTALLOMATOR.
-    #
-    # Must run after both the ignoredLabelsArray subtraction and the ignore-all rebuild in the
-    # caller, since that rebuild would otherwise reintroduce a superseded label.
-    [[ -n "${brewSupersedingLabels}" ]] || return 0
+    # Removes every Installomator label that Homebrew manages (see homebrew_supersede) from
+    # $labelsArray, the report and DiscoveredLabels. main() calls this after the IgnoredLabels
+    # subtraction and the ignore-all rebuild, which would otherwise put a label back.
+    (( ${#brewSupersededBy} )) || return 0
 
-    local -a _labelsArr _superseded_arr
+    local -a _labelsArr
     local _sup
     _labelsArr=(${(s/ /)labelsArray})
-    _superseded_arr=(${=brewSupersedingLabels})
-    for _sup in "${_superseded_arr[@]}"; do
+    for _sup in "${(@k)brewSupersededBy}"; do
         if (( ${_labelsArr[(Ie)${_sup}]} )); then
             _labelsArr=(${_labelsArr:#${_sup}})
-            log_notice "Homebrew supersedes Installomator label: ${_sup}"
+            log_notice "Homebrew supersedes Installomator label: ${_sup} (${brewSupersededBy[$_sup]})"
             remove_aap_report_item "${_sup}"
             remove_discovered_label "${_sup}"
         fi
     done
     labelsArray="${_labelsArr[*]}"
 }
-
 # ==== END HOMEBREW ====
 
 _resolve_label_staging_info() {
@@ -10059,7 +10344,19 @@ is_excluded_background_label() {
     [[ -z "${label}" ]] && return 1
     # Exact-element membership; a "${array[*]}" substring match depends on IFS and can also match
     # partial label names (#254).
-    (( ${excludedBackgroundLabelsArray[(Ie)${label}]} ))
+    (( ${excludedBackgroundLabelsArray[(Ie)${label}]} )) && return 0
+    # Homebrew labels have no fragment file, so the wildcard expansion of ExcludedBackgroundLabels
+    # never adds them. Match the raw patterns here, against the label or the package name
+    # (brewcask__* or google-chrome).
+    if is_brew_label "${label}"; then
+        local pattern name
+        name=$(homebrew_label_name "${label}")
+        for pattern in "${excludedBackgroundLabelsArray[@]}"; do
+            [[ "${pattern}" == *[\*\?]* ]] || { [[ "${pattern}" == "${name}" ]] && return 0; continue; }
+            [[ "${label}" == ${~pattern} || "${name}" == ${~pattern} ]] && return 0
+        done
+    fi
+    return 1
 }
 
 zoom_meeting_active() {
@@ -10359,60 +10656,47 @@ workflow_silent_patch_closed_apps() {
         _aap_mini_progress_item "${label}" "${display_string_silent_patch_progress}" "${progressCompleted}" "${progressTotal}"
 
         # Homebrew upgrades are silent by nature, so they run here too - that keeps behaviour
-        # consistent across InteractiveModes. A cask whose application is currently running is
-        # left queued for the dialog rather than replaced underneath the user.
+        # consistent across InteractiveModes. A cask whose application is open stays queued
+        # (brew_install_package returns 3) and is offered in the dialog instead.
         if is_brew_label "${label}"; then
+            local brewSilentExit=0
             if is_excluded_background_label "${label}"; then
                 log_info "Skipping silent background upgrade of '${label}' (listed in ExcludedBackgroundLabels); adding to user dialog queue."
-                remainingLabels+=("${label}")
-                _compute_version_subtitle "${label}"
-                newAppNamesArray+=("--listitem")
-                if [[ -n "$versionSubtitle" ]]; then
-                    newAppNamesArray+=("$(resolve_label_display_name "${label}"),icon=$(resolve_app_icon_path "${label}"),subtitle=${versionSubtitle}")
-                else
-                    newAppNamesArray+=("$(resolve_label_display_name "${label}"),icon=$(resolve_app_icon_path "${label}")")
-                fi
-                progressCompleted=$((progressCompleted + 1))
-                _aap_mini_progress_advance "${progressCompleted}" "${progressTotal}"
-                continue
-            fi
-            if brew_cask_app_is_running "${label}"; then
-                log_info "Application for '${label}' is running; adding to user dialog queue."
-                remainingLabels+=("${label}")
-                _compute_version_subtitle "${label}"
-                newAppNamesArray+=("--listitem")
-                if [[ -n "$versionSubtitle" ]]; then
-                    newAppNamesArray+=("$(resolve_label_display_name "${label}"),icon=$(resolve_app_icon_path "${label}"),subtitle=${versionSubtitle}")
-                else
-                    newAppNamesArray+=("$(resolve_label_display_name "${label}"),icon=$(resolve_app_icon_path "${label}")")
-                fi
-                progressCompleted=$((progressCompleted + 1))
-                _aap_mini_progress_advance "${progressCompleted}" "${progressTotal}"
-                continue
-            fi
-
-            log_info "Silent background upgrade for Homebrew package: ${label}"
-            brew_install_package "${label}"
-            local brewSilentExit=$?
-            if [[ ${brewSilentExit} -eq 0 ]]; then
-                log_notice "Silent background upgrade succeeded for: ${label}"
-                silent_patch_success_count=$((silent_patch_success_count + 1))
-                silent_patch_success_labels+=("${label}")
-                write_aap_receipt "${label}" "${AAPVersionByLabel[$label]:-}" "${brewSilentExit}"
-                remove_aap_report_item "${label}"
-                homebrew_remove_discovered "${label}"
+                brewSilentExit=3
             else
-                log_warning "Silent background upgrade failed for '${label}' (exit ${brewSilentExit}); adding to user dialog queue."
-                silentPatchErrors=$((silentPatchErrors + 1))
-                remainingLabels+=("${label}")
-                _compute_version_subtitle "${label}"
-                newAppNamesArray+=("--listitem")
-                if [[ -n "$versionSubtitle" ]]; then
-                    newAppNamesArray+=("$(resolve_label_display_name "${label}"),icon=$(resolve_app_icon_path "${label}"),subtitle=${versionSubtitle}")
-                else
-                    newAppNamesArray+=("$(resolve_label_display_name "${label}"),icon=$(resolve_app_icon_path "${label}")")
-                fi
+                log_info "Silent background upgrade for Homebrew package: ${label}"
+                brew_install_package "${label}"
+                brewSilentExit=$?
             fi
+            case ${brewSilentExit} in
+                0)
+                    log_notice "Silent background upgrade succeeded for: ${label}"
+                    silent_patch_success_count=$((silent_patch_success_count + 1))
+                    silent_patch_success_labels+=("${label}")
+                    write_aap_receipt "${label}" "${AAPVersionByLabel[$label]:-}" 0
+                    remove_aap_report_item "${label}"
+                    ;;
+                2)
+                    log_info "Homebrew package '${label}' no longer needs an upgrade; removed from the queue."
+                    remove_aap_report_item "${label}"
+                    ;;
+                *)
+                    if (( brewSilentExit == 1 )); then
+                        log_warning "Silent background upgrade failed for '${label}'; adding to user dialog queue."
+                        silentPatchErrors=$((silentPatchErrors + 1))
+                    elif (( brewSilentExit == 3 )) && ! is_excluded_background_label "${label}"; then
+                        log_info "Application for '${label}' is open; adding to user dialog queue."
+                    fi
+                    remainingLabels+=("${label}")
+                    _compute_version_subtitle "${label}"
+                    newAppNamesArray+=("--listitem")
+                    if [[ -n "$versionSubtitle" ]]; then
+                        newAppNamesArray+=("$(resolve_label_display_name "${label}"),icon=$(resolve_app_icon_path "${label}"),subtitle=${versionSubtitle}")
+                    else
+                        newAppNamesArray+=("$(resolve_label_display_name "${label}"),icon=$(resolve_app_icon_path "${label}")")
+                    fi
+                    ;;
+            esac
             progressCompleted=$((progressCompleted + 1))
             _aap_mini_progress_advance "${progressCompleted}" "${progressTotal}"
             continue
@@ -10631,24 +10915,38 @@ workflow_do_Installations() {
         done
 
         if is_brew_label "${label}"; then
-            # Homebrew upgrade path - no Installomator, no staged installer, no blocking process.
+            # Homebrew upgrade path - no Installomator, no staged installer. Homebrew never
+            # touches DIALOG_CMD_FILE the way Installomator does, so every outcome sets the
+            # listitem itself; otherwise it would spin on "Checking ..." for the rest of the dialog.
             brew_install_package "${label}"
             installomatorExitCode=$?
-            if [[ ${installomatorExitCode} -ne 0 ]]; then
-                log_error "Error upgrading Homebrew package ${label}. Exit code ${installomatorExitCode}"
-                itemStatus="fail"
-                swiftDialogUpdate "listitem: index: $i, status: fail"
-                let errorCount++
-            else
-                # Homebrew never touches DIALOG_CMD_FILE the way Installomator does, so nothing
-                # else ever flips this listitem out of "wait/Checking ..." on success - it would
-                # spin for the rest of the dialog even though the upgrade succeeded.
-                [ ${InteractiveModeOption} -ge 1 ] && swiftDialogUpdate "listitem: index: $i, status: success"
-                install_session_success_labels+=("${label}")
-                remove_aap_report_item "${label}"
-                homebrew_remove_discovered "${label}"
-            fi
-            write_aap_receipt "${label}" "${AAPVersionByLabel[$label]:-}" "${installomatorExitCode}"
+            case ${installomatorExitCode} in
+                0)
+                    [ ${InteractiveModeOption} -ge 1 ] && swiftDialogUpdate "listitem: index: $i, status: success"
+                    install_session_success_labels+=("${label}")
+                    remove_aap_report_item "${label}"
+                    write_aap_receipt "${label}" "${AAPVersionByLabel[$label]:-}" 0
+                    ;;
+                2)
+                    # Upgraded or removed outside AAP since discovery: nothing to do.
+                    [ ${InteractiveModeOption} -ge 1 ] && swiftDialogUpdate "listitem: index: $i, status: success, statustext: Up to date"
+                    remove_aap_report_item "${label}"
+                    installomatorExitCode=0
+                    ;;
+                3)
+                    # The app is open. It stays queued and is retried on the next run.
+                    itemStatus="pending"
+                    [ ${InteractiveModeOption} -ge 1 ] && swiftDialogUpdate "listitem: index: $i, status: pending, statustext: App is open"
+                    installomatorExitCode=0
+                    ;;
+                *)
+                    log_error "Error upgrading Homebrew package ${label}: ${brewFailureText[$label]:-exit ${installomatorExitCode}}"
+                    itemStatus="fail"
+                    swiftDialogUpdate "listitem: index: $i, status: fail"
+                    let errorCount++
+                    write_aap_receipt "${label}" "${AAPVersionByLabel[$label]:-}" "${installomatorExitCode}"
+                    ;;
+            esac
         elif [[ ${zoom_call_active_check_option} == "TRUE" && ${label} == "zoom"* ]] ; then
 
 	        if zoom_meeting_active; then
@@ -10821,6 +11119,13 @@ check_and_echo_errors() {
         done <<< "$input_text"
     }
     
+    # Homebrew failures are not in the Installomator log; add the brew output kept for each.
+    local _brewLabel
+    for _brewLabel in "${(@k)brewFailureText}"; do
+        [[ -n "${brewFailureText[$_brewLabel]}" ]] || continue
+        result+="${result:+$'\n'}${_brewLabel} : ${brewFailureText[$_brewLabel]}"
+    done
+
     # Print the formatted result with bullet points in the terminal
     formatted_error_result=$(print_with_bullet "$result")
     
@@ -11913,9 +12218,12 @@ main() {
     typeset -gA AAPInstalledVersionByLabel=()
     typeset -gA brewDisplayNames=()
     typeset -gA brewIconPaths=()
-    typeset -gA brewCaskAppByToken=()
-    typeset -gA brewInstallomatorLabelByApp=()
-    typeset -gA brewInstallomatorLabelByName=()
+    # Homebrew run state (see the HOMEBREW block): per queued label, then per installed cask,
+    # then the Installomator index used to detect overlaps.
+    typeset -gA brewAppNames=() brewQueuedLabels=() brewSupersededBy=() brewFailureText=()
+    typeset -gA brewStillOutdated=() brewOutdatedCurrent=()
+    typeset -gA brewCaskApp=() brewCaskNeedsSudo=() brewCaskAutoUpdates=() brewCaskLatest=() brewCaskPinned=()
+    typeset -gA brewLabelByApp=() brewLabelByName=() brewLabelExact=() brewAppByLabel=()
 
     # Determine if discovery should run based on workflow_disable_app_discovery_option and DiscoveryFrequency
     local run_discovery="FALSE"
@@ -12290,7 +12598,11 @@ main() {
                 # advertising an update that policy will never install (see workflow_pending_apps_dialog).
                 log_verbose "Pending-apps Install Now: pruning '${_rqLabel}' from the queue (excluded by IgnoredLabels policy)."
                 remove_aap_report_item "${_rqLabel}"
-                remove_discovered_label "${_rqLabel}"
+                if is_brew_label "${_rqLabel}"; then
+                    homebrew_store_remove "${_rqLabel}"
+                else
+                    remove_discovered_label "${_rqLabel}"
+                fi
                 continue
             fi
             reportQueueLabels+=("${_rqLabel}")
