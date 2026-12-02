@@ -9284,6 +9284,13 @@ homebrew_valid_version() {
     [[ "$1" =~ '^[A-Za-z0-9][A-Za-z0-9._+,:~-]*$' ]]
 }
 
+homebrew_valid_app() {
+    # A bundle name such as "Google Chrome.app": one path component, not hidden, no quotes or
+    # control characters.
+    [[ ${#1} -le 255 && "$1" == ?*.app && "$1" != .* && "$1" != */* ]] || return 1
+    [[ "$1" != *[\"\'\`\\[:cntrl:]]* ]]
+}
+
 homebrew_normalize_name() {
     # Lowercases and drops "-", "_" and "." so google-chrome and googlechrome compare equal.
     local name="${1:l}"
@@ -9771,6 +9778,8 @@ homebrew_register_label() {
     # Puts a brew label in this run's queue and sets what the dialog and installer need.
     # Usage: homebrew_register_label label type name app installed current
     local label="$1" type="$2" name="$3" app="$4"
+    # The app name comes from brew's JSON and is used in paths and process checks as root.
+    homebrew_valid_app "${app}" || app=""
     if [[ "${type}" == "cask" ]]; then
         brewDisplayNames[$label]="${name} (Homebrew Cask)"
     else
@@ -10180,33 +10189,186 @@ homebrew_refresh_outdated() {
     brewOutdatedKnown="TRUE"
 }
 
+brew_cask_app_path() {
+    # Prints the installed bundle path of a queued cask's app, or nothing.
+    local app="${brewAppNames[$1]:-}" dir
+    [[ -n "${app}" ]] || return 0
+    for dir in /Applications /Applications/Utilities; do
+        [[ -d "${dir}/${app}" ]] && { print -r -- "${dir}/${app}"; return 0; }
+    done
+    if [[ -n "${currentUserAccountName}" && "${currentUserAccountName}" != "FALSE" ]]; then
+        dir=$(/usr/bin/dscl . -read "/Users/${currentUserAccountName}" NFSHomeDirectory 2> /dev/null | /usr/bin/awk '{print $2}')
+        [[ -n "${dir}" && -d "${dir}/Applications/${app}" ]] && print -r -- "${dir}/Applications/${app}"
+    fi
+    return 0
+}
+
+brew_cask_app_pids() {
+    # Prints the PIDs of processes running from a queued cask's app bundle.
+    local label="$1" app line pid cmd path exe
+    app="${brewAppNames[$label]:-}"
+    [[ -n "${app}" ]] || return 0
+    # Read ps into a variable rather than piping to grep: grep's own command line contains
+    # the pattern.
+    while read -r pid cmd; do
+        [[ "${cmd}" == *"/${app}/Contents/MacOS/"* ]] && print -r -- "${pid}"
+    done <<< "$(/bin/ps -axo pid=,command= 2> /dev/null)"
+    path=$(brew_cask_app_path "${label}")
+    [[ -n "${path}" ]] || return 0
+    exe=$(/usr/bin/defaults read "${path}/Contents/Info.plist" CFBundleExecutable 2> /dev/null)
+    [[ -n "${exe}" ]] && /usr/bin/pgrep -x -- "${exe}" 2> /dev/null
+    return 0
+}
+
 brew_cask_app_is_running() {
     # True when a queued cask's application is running, or when AAP cannot tell which application
     # the cask installs. A cask upgrade replaces the bundle, and under Workbrew (or with another
-    # account's prefix) Homebrew cannot quit the app first, so AAP never upgrades an open app.
-    local label="$1" app path="" dir exe processes
+    # account's prefix) Homebrew cannot quit the app first, so AAP must handle an open app itself.
+    local label="$1"
     [[ "${label}" == brewcask__* ]] || return 1
-    app="${brewAppNames[$label]:-}"
-    if [[ -z "${app}" ]]; then
+    if [[ -z "${brewAppNames[$label]:-}" ]]; then
         log_warning "Homebrew: cannot tell which app ${label} installs; treating it as open"
         return 0
     fi
-    # Match in zsh rather than piping to grep: grep's own command line contains the pattern.
-    processes=$(/bin/ps -axo command= 2> /dev/null)
-    [[ "${processes}" == *"/${app}/Contents/MacOS/"* ]] && return 0
-    for dir in /Applications /Applications/Utilities; do
-        [[ -d "${dir}/${app}" ]] && { path="${dir}/${app}"; break; }
+    [[ -n "$(brew_cask_app_pids "${label}")" ]]
+}
+
+homebrew_as_console_user() {
+    # Runs a command in the console user's session (for dialogs, quitting and reopening apps).
+    [[ -n "${currentUserID}" && "${currentUserID}" != "FALSE" && "${currentUserID}" == <-> ]] || return 1
+    /bin/launchctl asuser "${currentUserID}" /usr/bin/sudo -u "${currentUserAccountName}" "$@"
+}
+
+homebrew_blocking_action() {
+    # The BLOCKING_PROCESS_ACTION Installomator uses on this run (from InstallomatorOptions), so
+    # Homebrew casks treat an open app the same way. Default: prompt_user.
+    local opt action="prompt_user"
+    for opt in ${=installomatorOptions}; do
+        [[ "${opt}" == BLOCKING_PROCESS_ACTION=* ]] && action="${${opt#*=}//[\"\']/}"
     done
-    [[ -z "${path}" ]] && return 1
-    exe=$(/usr/bin/defaults read "${path}/Contents/Info.plist" CFBundleExecutable 2> /dev/null)
-    [[ -n "${exe}" ]] && /usr/bin/pgrep -x -- "${exe}" > /dev/null 2>&1
+    print -r -- "${action}"
+}
+
+homebrew_wait_for_quit() {
+    # Waits up to $2 seconds (default 30) for the app to quit. True once it has.
+    local label="$1" limit="${2:-30}" waited=0
+    while [[ -n "$(brew_cask_app_pids "${label}")" ]]; do
+        (( waited >= limit )) && return 1
+        sleep 1
+        (( waited++ ))
+    done
+    return 0
+}
+
+homebrew_quit_app() {
+    # Asks the app to quit, as the console user, the way it would quit from its menu.
+    local label="$1" path bundleID
+    path=$(brew_cask_app_path "${label}")
+    [[ -n "${path}" ]] && bundleID=$(/usr/bin/defaults read "${path}/Contents/Info.plist" CFBundleIdentifier 2> /dev/null)
+    if [[ -n "${bundleID}" ]]; then
+        homebrew_as_console_user /usr/bin/osascript -e 'on run argv' -e 'tell application id (item 1 of argv) to quit' -e 'end run' "${bundleID}" &> /dev/null
+    else
+        homebrew_as_console_user /usr/bin/osascript -e 'on run argv' -e 'tell application (item 1 of argv) to quit' -e 'end run' "${brewAppNames[$label]%.app}" &> /dev/null
+    fi
+    homebrew_wait_for_quit "${label}" 30
+}
+
+homebrew_kill_app() {
+    local label="$1" pid
+    for pid in $(brew_cask_app_pids "${label}"); do
+        kill -TERM "${pid}" 2> /dev/null
+    done
+    homebrew_wait_for_quit "${label}" 10 && return 0
+    for pid in $(brew_cask_app_pids "${label}"); do
+        kill -KILL "${pid}" 2> /dev/null
+    done
+    homebrew_wait_for_quit "${label}" 5
+}
+
+homebrew_user_dialog() {
+    # Usage: homebrew_user_dialog "message" "button" ["cancel button"] seconds
+    # Shows a dialog to the console user. Prints the button pressed, or nothing on timeout.
+    local message="$1" button="$2" cancel="$3" seconds="$4"
+    local -a script
+    if [[ -n "${cancel}" ]]; then
+        script=(-e 'on run argv'
+            -e 'set r to display dialog (item 1 of argv) with title "App Auto-Patch" buttons {(item 3 of argv), (item 2 of argv)} default button 2 cancel button 1 giving up after ((item 4 of argv) as integer) with icon caution'
+            -e 'if gave up of r then return ""'
+            -e 'return button returned of r'
+            -e 'end run')
+    else
+        script=(-e 'on run argv'
+            -e 'set r to display dialog (item 1 of argv) with title "App Auto-Patch" buttons {(item 2 of argv)} default button 1 giving up after ((item 4 of argv) as integer) with icon caution'
+            -e 'if gave up of r then return ""'
+            -e 'return button returned of r'
+            -e 'end run')
+    fi
+    homebrew_as_console_user /usr/bin/osascript "${script[@]}" "${message}" "${button}" "${cancel:-}" "${seconds}" 2> /dev/null
+}
+
+homebrew_close_open_app() {
+    # A user-initiated install found the cask's app open. Handles it the way Installomator would
+    # under BLOCKING_PROCESS_ACTION. Returns 0 once the app is closed (brewReopenApp is set so
+    # it is reopened after the upgrade), or 3 to keep the package queued.
+    local label="$1" action appName answer
+    action=$(homebrew_blocking_action)
+    appName="${brewAppNames[$label]%.app}"
+    brewReopenApp[$label]=$(brew_cask_app_path "${label}")
+    log_info "Homebrew: ${appName} is open; BLOCKING_PROCESS_ACTION=${action}"
+
+    case "${action}" in
+        ignore)
+            # Installomator installs over a running app with this setting; do the same.
+            unset "brewReopenApp[$label]"
+            return 0
+            ;;
+        silent_fail)
+            ;;
+        kill)
+            homebrew_kill_app "${label}" && return 0
+            ;;
+        quit|quit_kill)
+            homebrew_quit_app "${label}" && return 0
+            [[ "${action}" == "quit_kill" ]] && homebrew_kill_app "${label}" && return 0
+            ;;
+        tell_user|tell_user_then_kill)
+            homebrew_user_dialog "${appName} needs to quit so it can be updated. It will reopen when the update is done." "OK" "" 60 > /dev/null
+            homebrew_quit_app "${label}" && return 0
+            [[ "${action}" == "tell_user_then_kill" ]] && homebrew_kill_app "${label}" && return 0
+            ;;
+        *)
+            # prompt_user, prompt_user_loop, prompt_user_then_kill, and anything unrecognised.
+            answer=$(homebrew_user_dialog "${appName} needs to quit so it can be updated. Save your work, then click Quit and Update. It will reopen when the update is done." "Quit and Update" "Not Now" 300)
+            if [[ "${answer}" == "Quit and Update" ]]; then
+                homebrew_quit_app "${label}" && return 0
+            fi
+            [[ "${action}" == "prompt_user_then_kill" ]] && homebrew_kill_app "${label}" && return 0
+            ;;
+    esac
+    unset "brewReopenApp[$label]"
+    log_info "Homebrew: ${appName} is still open; leaving ${label} queued"
+    return 3
+}
+
+homebrew_reopen_app() {
+    # Reopens an app AAP closed for its upgrade.
+    local label="$1" path="${brewReopenApp[$1]:-}"
+    unset "brewReopenApp[$label]"
+    [[ -n "${path}" && -d "${path}" ]] || return 0
+    log_info "Homebrew: reopening ${path:t}"
+    homebrew_as_console_user /usr/bin/open "${path}" &> /dev/null
+    return 0
 }
 
 brew_install_package() {
     # Upgrades one queued Homebrew package.
+    # Usage: brew_install_package label [interactive]
+    # "interactive" means the user asked for this install (Install Now, the patching dialog, a
+    # deadline): an open app is then handled per BLOCKING_PROCESS_ACTION and reopened afterwards.
+    # Otherwise (background and silent runs) an open app is left alone.
     # Returns 0 upgraded, 1 failed (reason in brewFailureText), 2 nothing to do (already current,
     # no longer installed, or no longer allowed - drop it), 3 its app is open (keep it queued).
-    local label="$1" type name rc log_file
+    local label="$1" mode="${2:-}" type name rc log_file
     type=$(homebrew_label_type "${label}")
     name=$(homebrew_label_name "${label}")
     unset "brewFailureText[$label]"
@@ -10233,8 +10395,11 @@ brew_install_package() {
         return 2
     fi
     if brew_cask_app_is_running "${label}"; then
-        log_info "Homebrew: ${name} is open; leaving it queued until it is closed"
-        return 3
+        if [[ "${mode}" != "interactive" || -z "${brewAppNames[$label]:-}" ]]; then
+            log_info "Homebrew: ${name} is open; leaving it queued until it is closed"
+            return 3
+        fi
+        homebrew_close_open_app "${label}" || return 3
     fi
 
     log_file=$(mktemp /private/tmp/aap_brew_XXXXXX) || return 1
@@ -10246,6 +10411,7 @@ brew_install_package() {
     fi
     rc=$?
     cat "${log_file}" >> "${appAutoPatchLog}"
+    homebrew_reopen_app "${label}"
     if (( rc == 0 )); then
         homebrew_forget_label "${label}"
         rm -f "${log_file}"
@@ -10918,7 +11084,11 @@ workflow_do_Installations() {
             # Homebrew upgrade path - no Installomator, no staged installer. Homebrew never
             # touches DIALOG_CMD_FILE the way Installomator does, so every outcome sets the
             # listitem itself; otherwise it would spin on "Checking ..." for the rest of the dialog.
-            brew_install_package "${label}"
+            if [ ${InteractiveModeOption} -ge 1 ]; then
+                brew_install_package "${label}" interactive
+            else
+                brew_install_package "${label}"
+            fi
             installomatorExitCode=$?
             case ${installomatorExitCode} in
                 0)
@@ -12220,6 +12390,7 @@ main() {
     typeset -gA brewIconPaths=()
     # Homebrew run state (see the HOMEBREW block): per queued label, then per installed cask,
     # then the Installomator index used to detect overlaps.
+    typeset -gA brewReopenApp=()
     typeset -gA brewAppNames=() brewQueuedLabels=() brewSupersededBy=() brewFailureText=()
     typeset -gA brewStillOutdated=() brewOutdatedCurrent=()
     typeset -gA brewCaskApp=() brewCaskNeedsSudo=() brewCaskAutoUpdates=() brewCaskLatest=() brewCaskPinned=()

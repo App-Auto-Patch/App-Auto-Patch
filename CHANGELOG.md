@@ -20,7 +20,7 @@ This is a user-facing summary of App Auto-Patch releases: what changed, what's n
 	- Managed Preference Key: `<key>HomebrewIgnoredFormulae</key>` `<string>formula1 formula2</string>`
 	- CLI: `--homebrew-enabled` / `-disabled`, `--homebrew-cask-enabled` / `-disabled`, `--homebrew-formula-enabled` / `-disabled`, `--homebrew-priority=`, `--homebrew-preferred-packages=`, `--homebrew-binary-path=`, `--homebrew-ignored-casks=`, `--homebrew-ignored-formulae=`
 	- **Workbrew** is supported: AAP runs Homebrew through Workbrew's `/opt/workbrew/bin/brew` wrapper when `/etc/homebrew/brew.env` requires it, and manages casks, including `.pkg` casks, that way
-	- A cask is never upgraded while its app is open; it stays queued and is retried on the next run
+	- Background runs never upgrade a cask while its app is open. When the user starts the install (Install Now, the patching dialog or a deadline), the app is handled per `BLOCKING_PROCESS_ACTION`, the same as Installomator: AAP prompts, quits the app, upgrades it and reopens it. If it stays open, it is retried on the next run
 	- Casks that declare `auto_updates true` or `version :latest`, pinned packages, and (outside Workbrew) `.pkg` casks are not managed, and Installomator keeps patching those apps
 	- A package that fails to upgrade three times at the same version is skipped until a newer version is released
 	- `--reset-labels` clears the Homebrew queue, the superseded labels and the failure counts alongside the other label lists
