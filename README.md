@@ -35,9 +35,9 @@ Report a bug or suggest a feature for App Auto-Patch 4 or the Configuration Help
 
 ---
 
-# App Auto-Patch 3.7.7
+# App Auto-Patch 3.8.0
 
-The shell script version of App Auto-Patch, `App-Auto-Patch-via-Dialog.zsh`, which uses [swiftDialog](https://swiftdialog.app) for its prompts. Everything below this point is about 3.7.7.
+The shell script version of App Auto-Patch, `App-Auto-Patch-via-Dialog.zsh`, which uses [swiftDialog](https://swiftdialog.app) for its prompts. Everything below this point is about 3.8.0.
 
 ![GitHub release (latest by date)](https://img.shields.io/github/v/release/App-Auto-Patch/App-Auto-Patch?display_name=tag) ![GitHub pre-release (latest by date)](https://img.shields.io/github/v/release/App-Auto-Patch/App-Auto-Patch?display_name=tag&include_prereleases) ![GitHub issues](https://img.shields.io/github/issues-raw/App-Auto-Patch/App-Auto-Patch) ![GitHub closed issues](https://img.shields.io/github/issues-closed-raw/App-Auto-Patch/App-Auto-Patch) ![GitHub pull requests](https://img.shields.io/github/issues-pr-raw/App-Auto-Patch/App-Auto-Patch) ![GitHub closed pull requests](https://img.shields.io/github/issues-pr-closed-raw/App-Auto-Patch/App-Auto-Patch) [![swiftDialog](https://img.shields.io/badge/swiftDialog-Enabled-blue)](https://swiftdialog.app)
 
@@ -49,6 +49,21 @@ App Auto-Patch is a MDM-agnostic Third Party Patching tool that combines local a
 ## Why Build This
 
 App Auto-Patch simplifies the process of inventorying installed applications and patching them, for any MDM. For those using Jamf Pro, this helps eliminate the need to create multiple Smart Groups, Policies, Patch Management Titles, etc., within Jamf Pro. It provides an easy way to keep end users' applications updated with minimal effort.
+
+## New features/Specific Changes in 3.8.0
+- **Homebrew Support**: App Auto-Patch can now discover and upgrade outdated Homebrew casks and formulae in the same run as Installomator labels. Packages appear in the same patching dialog, honour the same deferral timers and hard deadlines, and are written to the same report. Disabled by default.
+	- `<key>HomebrewEnabled</key>` `<true/>` | `<false/>` - default `false`
+	- `<key>HomebrewCaskEnabled</key>` / `<key>HomebrewFormulaEnabled</key>` - default `true` for both
+	- `<key>HomebrewPriority</key>` `<string>INSTALLOMATOR</string>` (default) or `<string>HOMEBREW</string>` - which tool wins when the same software is available from both. A cask matches an Installomator label with the same name, a label that installs the same `.app` (so `google-chrome` matches `googlechrome`), or a label whose name is the same ignoring case, `-`, `_` and `.` (so `microsoft-word` matches `microsoftword`). Formulae match by exact name only
+	- `<key>HomebrewPreferredPackages</key>` - a space-separated list that inverts `HomebrewPriority` per package. Under `INSTALLOMATOR` priority these packages come from Homebrew; under `HOMEBREW` priority they come from Installomator. List the cask or formula name, or the Installomator label it matches
+	- `<key>HomebrewBinaryPath</key>` - optional; `/opt/homebrew/bin/brew` and `/usr/local/bin/brew` are probed automatically. Ignored when `/etc/homebrew/brew.env` forces a wrapper (Workbrew)
+	- `<key>HomebrewIgnoredCasks</key>` / `<key>HomebrewIgnoredFormulae</key>` - space-separated exact package names. Use these rather than `IgnoredLabels`, which cannot represent versioned formula names such as `openssl@3`. `IgnoredLabels` applies only to Installomator labels, so `IgnoredLabels="*"` does not remove Homebrew packages
+	- **Workbrew**: when `/etc/homebrew/brew.env` sets `HOMEBREW_FORCE_BREW_WRAPPER` (Workbrew sets it to `/opt/workbrew/bin/brew`), AAP runs that wrapper, which runs Homebrew as the `workbrew` account. The wrapper and its folder must be owned by root and writable only by root, or Homebrew is skipped. Casks, including `.pkg` casks, are managed through the wrapper. Workbrew's own upgrade policies keep running; AAP checks that a package is still outdated right before upgrading it, so the two do not upgrade the same package twice
+	- Without a wrapper, Homebrew runs de-privileged as the owner of the Homebrew repository (`/opt/homebrew` on Apple silicon, `/usr/local/Homebrew` on Intel). If it is owned by root, Homebrew is skipped and the reason is logged. If it is owned by an account other than the logged-in user - including when no one is logged in - formulae are still managed as that owner and casks are held back. `.pkg` casks and casks whose uninstall removes package receipts need `sudo`, which brew cannot get from a LaunchDaemon, so they are left to Installomator
+	- Open apps: background and silent runs never upgrade a cask while its app is open; it stays queued for the next run. When the user starts the install (Install Now, the patching dialog or a deadline), an open app is handled like Installomator handles it, using `BLOCKING_PROCESS_ACTION` from `InstallomatorOptions` (default `prompt_user`): AAP prompts or tells the user, quits or force-quits the app as that setting says, upgrades it, and reopens it. If the app stays open it is shown as "App is open" and retried on the next run. A cask whose app AAP cannot identify is treated as open and never quit
+	- Not managed: casks that update themselves (`auto_updates true` or `version :latest`), pinned packages, and casks Homebrew will not upgrade. When a cask is not managed, Installomator keeps patching that app. A package that fails to upgrade three times in a row at the same version is skipped until a newer version is available
+	- Ownership: priority applies whenever an app is installed and managed by both tools, not only when both report it outdated
+	- `HomebrewIgnoredCasks` / `HomebrewIgnoredFormulae` accept the full tap name (`hashicorp/tap/terraform`) or the short name (`terraform`). `ExcludedBackgroundLabels` wildcards (for example `brewcask__*`) apply to Homebrew packages
 
 ## New features/Specific Changes in 3.7.7
 - The Zoom call active check no longer reports a meeting because of an `aomhost` process that Zoom keeps running while the app is open. A meeting is detected when Zoom's `CptHost` process is running, or when Zoom has meeting media connections on UDP port 8801. (#343)
