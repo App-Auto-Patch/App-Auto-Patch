@@ -1522,6 +1522,8 @@ sync_removed_managed_preferences() {
         DeferralTimerWorkflowRelaunch DialogIcon DialogOnTop DialogQuitHandlingDiscoveryStaging \
         DialogTimeoutConfirmInstall DialogTimeoutDeferral DialogTimeoutDeferralAction \
         DiscoveryFrequency ExcludedBackgroundLabels GitHubAPIAuthEnabled GitHubAPIToken \
+        HomebrewBinaryPath HomebrewCaskEnabled HomebrewEnabled HomebrewFormulaEnabled \
+        HomebrewIgnoredCasks HomebrewIgnoredFormulae HomebrewPreferredPackages HomebrewPriority \
         IgnoreAppsInHomeFolder IgnoreDNDApps IgnoredLabels InstallomatorOptions \
         InstallomatorUpdateDisable InstallomatorVersion InstallomatorVersionCustomBranchName \
         InstallomatorVersionCustomRepoPath InteractiveMode MonthlyPatchingCadenceEnabled \
@@ -3012,34 +3014,44 @@ manage_parameter_options() {
     fi
     { [[ -n "${zoom_call_active_check_option}" ]]; } && log_verbose "zoom_call_active_check_option is: ${zoom_call_active_check_option}"
 
-    # Manage Homebrew settings and save to ${appAutoPatchLocalPLIST}. Defaults are applied here,
+    # Manage Homebrew settings and save to ${appAutoPatchLocalPLIST}. The three on/off keys accept
+    # a plist boolean or TRUE/FALSE in any case, like the settings above. Defaults are applied here,
     # not in set_defaults, so the managed > CLI > local precedence chain above can distinguish
     # "not specified" from "specified as FALSE".
-    if [[ "${homebrew_enabled_option}" -eq 1 ]] || [[ "${homebrew_enabled_option}" == "TRUE" ]]; then
-        homebrew_enabled_option="TRUE"
-        defaults write "${appAutoPatchLocalPLIST}" HomebrewEnabled -bool true
-    else
-        homebrew_enabled_option="FALSE"
-        defaults write "${appAutoPatchLocalPLIST}" HomebrewEnabled -bool false
-    fi
+    case "${homebrew_enabled_option:l}" in
+        1|true)  homebrew_enabled_option="TRUE" ;;
+        0|false) homebrew_enabled_option="FALSE" ;;
+        "")      homebrew_enabled_option="FALSE" ;;
+        *)
+            log_error "HomebrewEnabled must be a boolean (or TRUE/FALSE); using FALSE."
+            homebrew_enabled_option="FALSE"
+        ;;
+    esac
+    defaults write "${appAutoPatchLocalPLIST}" HomebrewEnabled -bool "${homebrew_enabled_option:l}"
     log_verbose "homebrew_enabled_option is: ${homebrew_enabled_option}"
 
-    if [[ "${homebrew_cask_enabled_option}" -eq 1 ]] || [[ "${homebrew_cask_enabled_option}" == "TRUE" ]] || [[ -z "${homebrew_cask_enabled_option}" ]]; then
-        homebrew_cask_enabled_option="TRUE"
-        defaults write "${appAutoPatchLocalPLIST}" HomebrewCaskEnabled -bool true
-    else
-        homebrew_cask_enabled_option="FALSE"
-        defaults write "${appAutoPatchLocalPLIST}" HomebrewCaskEnabled -bool false
-    fi
+    case "${homebrew_cask_enabled_option:l}" in
+        1|true)  homebrew_cask_enabled_option="TRUE" ;;
+        0|false) homebrew_cask_enabled_option="FALSE" ;;
+        "")      homebrew_cask_enabled_option="TRUE" ;;
+        *)
+            log_error "HomebrewCaskEnabled must be a boolean (or TRUE/FALSE); using TRUE."
+            homebrew_cask_enabled_option="TRUE"
+        ;;
+    esac
+    defaults write "${appAutoPatchLocalPLIST}" HomebrewCaskEnabled -bool "${homebrew_cask_enabled_option:l}"
     log_verbose "homebrew_cask_enabled_option is: ${homebrew_cask_enabled_option}"
 
-    if [[ "${homebrew_formula_enabled_option}" -eq 1 ]] || [[ "${homebrew_formula_enabled_option}" == "TRUE" ]] || [[ -z "${homebrew_formula_enabled_option}" ]]; then
-        homebrew_formula_enabled_option="TRUE"
-        defaults write "${appAutoPatchLocalPLIST}" HomebrewFormulaEnabled -bool true
-    else
-        homebrew_formula_enabled_option="FALSE"
-        defaults write "${appAutoPatchLocalPLIST}" HomebrewFormulaEnabled -bool false
-    fi
+    case "${homebrew_formula_enabled_option:l}" in
+        1|true)  homebrew_formula_enabled_option="TRUE" ;;
+        0|false) homebrew_formula_enabled_option="FALSE" ;;
+        "")      homebrew_formula_enabled_option="TRUE" ;;
+        *)
+            log_error "HomebrewFormulaEnabled must be a boolean (or TRUE/FALSE); using TRUE."
+            homebrew_formula_enabled_option="TRUE"
+        ;;
+    esac
+    defaults write "${appAutoPatchLocalPLIST}" HomebrewFormulaEnabled -bool "${homebrew_formula_enabled_option:l}"
     log_verbose "homebrew_formula_enabled_option is: ${homebrew_formula_enabled_option}"
 
     # HomebrewPriority accepts only INSTALLOMATOR or HOMEBREW; anything else falls back with a warning.

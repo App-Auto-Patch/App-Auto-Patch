@@ -327,21 +327,21 @@
         "HomebrewEnabled": {
             "type": "boolean",
             "title": "Homebrew Enabled",
-            "default": "0",
+            "default": false,
             "description": "Discover and upgrade outdated Homebrew casks and formulae alongside Installomator labels. Disabled by default.",
             "property_order": 1300
         },
         "HomebrewCaskEnabled": {
             "type": "boolean",
             "title": "Homebrew Casks Enabled",
-            "default": "1",
+            "default": true,
             "description": "Manage outdated Homebrew casks. Only applies when Homebrew Enabled is on.",
             "property_order": 1301
         },
         "HomebrewFormulaEnabled": {
             "type": "boolean",
             "title": "Homebrew Formulae Enabled",
-            "default": "1",
+            "default": true,
             "description": "Manage outdated Homebrew formulae. Only applies when Homebrew Enabled is on.",
             "property_order": 1302
         },
