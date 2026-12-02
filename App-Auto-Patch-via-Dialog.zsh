@@ -8354,6 +8354,18 @@ dialog_install_hard_deadline() {
     done
 }
 
+_aap_json_escape() {
+    # Escapes a string for use inside a JSON string literal.
+    local value="$1"
+    value="${value//\\/\\\\}"
+    value="${value//\"/\\\"}"
+    value="${value//$'\t'/\\t}"
+    value="${value//$'\n'/\\n}"
+    value="${value//$'\r'/\\r}"
+    value="${value//[[:cntrl:]]/}"
+    print -r -- "${value}"
+}
+
 function write_aap_receipt() {
 
     # Write a receipt for the app installation
@@ -8370,23 +8382,31 @@ function write_aap_receipt() {
     local timestamp
     timestamp="$(date +"%Y-%m-%d %l:%M:%S +0000")"
 
-    # Create the receipts directory if it doesn't exist
-    mkdir -p "${appAutoPatchReceiptsFolder}/${label}"
+    # The folder name comes from the label, and Homebrew labels can contain "/" (tap names such
+    # as hashicorp/tap/terraform). Keep it to one safe path component.
+    local folderName="${label//[^A-Za-z0-9@+._-]/_}"
+    [[ -z "${folderName}" || "${folderName}" == .* ]] && folderName="_${folderName}"
 
-    local appDir="${appAutoPatchReceiptsFolder}/${label}"
+    # Values go into JSON, so escape them.
+    local jsonLabel jsonVersion
+    jsonLabel=$(_aap_json_escape "${label}")
+    jsonVersion=$(_aap_json_escape "${version}")
+
+    local appDir="${appAutoPatchReceiptsFolder}/${folderName}"
+    mkdir -p "${appDir}"
     local history="${appDir}/history.json"
     local latest="${appDir}/latest.json"
 
     # Append to history
     printf '{"timestamp":"%s","label":"%s","version":"%s","exitCode":%d,"status":"%s"}\n' \
-      "$timestamp" "$label" "$version" "$exitCode" "$aap_status" >> "$history"
+      "$timestamp" "$jsonLabel" "$jsonVersion" "$exitCode" "$aap_status" >> "$history"
 
     # Write latest receipt
     cat > "$latest" <<EOF
 {
   "timestamp": "$timestamp",
-  "label": "$label",
-  "version": "$version",
+  "label": "$jsonLabel",
+  "version": "$jsonVersion",
   "exitCode": $exitCode,
   "status": "$aap_status"
 }
