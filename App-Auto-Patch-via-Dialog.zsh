@@ -10245,6 +10245,7 @@ workflow_silent_patch_closed_apps() {
             if [[ ${brewSilentExit} -eq 0 ]]; then
                 log_notice "Silent background upgrade succeeded for: ${label}"
                 silent_patch_success_count=$((silent_patch_success_count + 1))
+                silent_patch_success_labels+=("${label}")
                 write_aap_receipt "${label}" "${AAPVersionByLabel[$label]:-}" "${brewSilentExit}"
                 remove_aap_report_item "${label}"
                 homebrew_remove_discovered "${label}"
@@ -10483,6 +10484,7 @@ workflow_do_Installations() {
             installomatorExitCode=$?
             if [[ ${installomatorExitCode} -ne 0 ]]; then
                 log_error "Error upgrading Homebrew package ${label}. Exit code ${installomatorExitCode}"
+                itemStatus="fail"
                 swiftDialogUpdate "listitem: index: $i, status: fail"
                 let errorCount++
             else
@@ -10490,6 +10492,7 @@ workflow_do_Installations() {
                 # else ever flips this listitem out of "wait/Checking ..." on success - it would
                 # spin for the rest of the dialog even though the upgrade succeeded.
                 [ ${InteractiveModeOption} -ge 1 ] && swiftDialogUpdate "listitem: index: $i, status: success"
+                install_session_success_labels+=("${label}")
                 remove_aap_report_item "${label}"
                 homebrew_remove_discovered "${label}"
             fi
