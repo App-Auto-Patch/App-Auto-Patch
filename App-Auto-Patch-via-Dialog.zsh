@@ -12154,12 +12154,14 @@ main() {
 
         # In ignore-all mode the subtraction above cannot do the work, because IgnoredLabels holds the
         # "*" flag rather than an entry per label. Keep only required and optional labels (#254).
+        # Homebrew packages are kept too: IgnoredLabels applies to Installomator labels, and
+        # HomebrewIgnoredCasks / HomebrewIgnoredFormulae already removed any ignored package.
         if [[ "${ignore_all_labels}" == "TRUE" ]]; then
             local -a allowedLabels=()
             local candidateLabel
             for candidateLabel in ${(s/ /)labelsArray}; do
                 [[ -z "${candidateLabel}" ]] && continue
-                if (( ${requiredLabelsArray[(Ie)${candidateLabel}]} )) || (( ${optionalLabelsArray[(Ie)${candidateLabel}]} )); then
+                if is_brew_label "${candidateLabel}" || (( ${requiredLabelsArray[(Ie)${candidateLabel}]} )) || (( ${optionalLabelsArray[(Ie)${candidateLabel}]} )); then
                     allowedLabels+=("${candidateLabel}")
                 else
                     log_verbose "Dropping ${candidateLabel} from the queue (IgnoredLabels is '*' and this label is neither required nor optional)."
