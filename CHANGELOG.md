@@ -13,7 +13,7 @@ This is a user-facing summary of App Auto-Patch releases: what changed, what's n
 	- Managed Preference Key: `<key>HomebrewEnabled</key>` `<true/>` | `<false/>` - default: `false`
 	- Managed Preference Key: `<key>HomebrewCaskEnabled</key>` `<true/>` | `<false/>` - default: `true`
 	- Managed Preference Key: `<key>HomebrewFormulaEnabled</key>` `<true/>` | `<false/>` - default: `true`
-	- Managed Preference Key: `<key>HomebrewPriority</key>` `<string>INSTALLOMATOR | HOMEBREW</string>` - default: `INSTALLOMATOR`. Decides which tool wins when a package is available from both.
+	- Managed Preference Key: `<key>HomebrewPriority</key>` `<string>INSTALLOMATOR | HOMEBREW</string>` - default: `INSTALLOMATOR`. Decides which tool wins when a package is available from both. Casks are matched to Installomator labels by name, by the `.app` they install, or by name ignoring case, `-`, `_` and `.`.
 	- Managed Preference Key: `<key>HomebrewPreferredPackages</key>` `<string>pkg1 pkg2</string>` - per-package override of `HomebrewPriority`. Under `INSTALLOMATOR` priority these packages are taken from Homebrew instead; under `HOMEBREW` priority they are taken from Installomator instead.
 	- Managed Preference Key: `<key>HomebrewBinaryPath</key>` `<string>/opt/homebrew/bin/brew</string>` - optional; auto-detected when unset
 	- Managed Preference Key: `<key>HomebrewIgnoredCasks</key>` `<string>cask1 cask2</string>`

@@ -26,7 +26,7 @@
 
 scriptVersion="3.8.0"
 scriptDate="2026/12/02"
-scriptBuild="3.8.0.2612020000"
+scriptBuild="3.8.0.2612021503"
 scriptFunctionalName="App Auto-Patch"
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 autoload -Uz is-at-least
@@ -7076,6 +7076,36 @@ swiftDialogCommand(){
     
 }
 
+# Sets ${label_app_targetDir} and ${label_app_name} (the .app bundle name, which may include a
+# subfolder) from a label's fragment. The caller declares both as locals. Used for the dialog
+# icon and for matching Homebrew casks to Installomator labels.
+_aap_label_app_location() {
+    local label="$1"
+    local fragment name folderName targetDir appName  # Variables that may be referenced in label fragment
+    fragment="$(_aap_fragment_path_for_label "$label")"
+
+    # Extract raw values from label fragment (these may contain variable references like ${folderName})
+    local raw_name="$(awk -F\" '/^[[:space:]]*name=/{print $2; exit}' "$fragment")"
+    local raw_folderName="$(awk -F\" '/^[[:space:]]*folderName=/{print $2; exit}' "$fragment")"
+    local raw_targetDir="$(awk -F\" '/^[[:space:]]*targetDir=/{print $2; exit}' "$fragment")"
+    local raw_appName="$(awk -F\" '/^[[:space:]]*appName=/{print $2; exit}' "$fragment")"
+
+    # Evaluate variables in dependency order (folderName first, then appName which may reference it)
+    # Using eval to resolve any variable references like ${folderName} in appName
+    [[ -n "$raw_name" ]] && eval "name=\"$raw_name\""
+    [[ -n "$raw_folderName" ]] && eval "folderName=\"$raw_folderName\""
+    [[ -n "$raw_targetDir" ]] && eval "targetDir=\"$raw_targetDir\""
+    [[ -n "$raw_appName" ]] && eval "appName=\"$raw_appName\""
+
+    label_app_targetDir="${targetDir:-/}"
+    # Use appName if available, otherwise name, and ensure the .app extension
+    if [[ -z "$appName" ]]; then
+        label_app_name="${name}.app"
+    else
+        label_app_name="${appName%.app}.app"
+    fi
+}
+
 # Resolves the app icon path for dialog display from a label's targetDir/appName/folderName
 # (supports non-traditional install paths). Usage: resolve_app_icon_path "label_name"
 # Returns the app path, or $logoImage as a fallback.
@@ -7087,33 +7117,11 @@ resolve_app_icon_path() {
         echo "${brewIconPaths[$label]:-SF=shippingbox.fill}"
         return
     fi
-    local icon_appName icon_targetDir icon_name icon_path
-    local name folderName targetDir appName  # Variables that may be referenced in label fragment
-    
-    # Extract raw values from label fragment (these may contain variable references like ${folderName})
-    local raw_name="$(awk -F\" '/^[[:space:]]*name=/{print $2; exit}' "$(_aap_fragment_path_for_label "$label")")"
-    local raw_folderName="$(awk -F\" '/^[[:space:]]*folderName=/{print $2; exit}' "$(_aap_fragment_path_for_label "$label")")"
-    local raw_targetDir="$(awk -F\" '/^[[:space:]]*targetDir=/{print $2; exit}' "$(_aap_fragment_path_for_label "$label")")"
-    local raw_appName="$(awk -F\" '/^[[:space:]]*appName=/{print $2; exit}' "$(_aap_fragment_path_for_label "$label")")"
-    
-    # Evaluate variables in dependency order (folderName first, then appName which may reference it)
-    # Using eval to resolve any variable references like ${folderName} in appName
-    [[ -n "$raw_name" ]] && eval "name=\"$raw_name\""
-    [[ -n "$raw_folderName" ]] && eval "folderName=\"$raw_folderName\""
-    [[ -n "$raw_targetDir" ]] && eval "targetDir=\"$raw_targetDir\""
-    [[ -n "$raw_appName" ]] && eval "appName=\"$raw_appName\""
-    
-    # Set resolved values with defaults
-    icon_name="$name"
-    icon_targetDir="${targetDir:-/}"
-    
-    # Determine app name - use appName if available, otherwise use name
-    if [[ -z "$appName" ]]; then
-        icon_appName="${icon_name}.app"
-    else
-        # Ensure .app extension
-        icon_appName="${appName%.app}.app"
-    fi
+    local icon_appName icon_targetDir icon_path
+    local label_app_targetDir label_app_name
+    _aap_label_app_location "${label}"
+    icon_targetDir="${label_app_targetDir}"
+    icon_appName="${label_app_name}"
     
     # Check paths in priority order (matching PgetAppVersion): targetDir, /Applications/,
     # /Applications/Utilities/, mdfind (Spotlight), then fall back to logoImage.
@@ -9352,13 +9360,25 @@ resolve_brew_icon_path() {
     # generic SF Symbol; casks are matched against an installed application bundle so the
     # dialog shows the real app icon.
     #
-    # Usage: resolve_brew_icon_path cask|formula "package-name"
+    # Usage: resolve_brew_icon_path cask|formula "package-name" ["App Name.app"]
+    # The third argument is the cask's .app artifact from `brew info`, when discovery has it.
     local pkg_type="$1"
     local pkg_name="$2"
+    local cask_app="${3:-}"
 
     if [[ "${pkg_type}" == "formula" ]]; then
         echo "SF=terminal"
         return
+    fi
+
+    if [[ -n "${cask_app}" ]]; then
+        local app_dir
+        for app_dir in /Applications /Applications/Utilities; do
+            if [[ -d "${app_dir}/${cask_app}" ]]; then
+                echo "${app_dir}/${cask_app}"
+                return
+            fi
+        done
     fi
 
     local cap_name
@@ -9457,17 +9477,105 @@ homebrew_record_discovered() { homebrew_plist_record HomebrewDiscoveredPackages 
 homebrew_read_discovered() { homebrew_plist_read HomebrewDiscoveredPackages }
 homebrew_remove_discovered() { homebrew_plist_remove HomebrewDiscoveredPackages "$1" }
 
+homebrew_normalize_name() {
+    # Lowercases and drops "-", "_" and "." so google-chrome and googlechrome compare equal.
+    local name="${1:l}"
+    print -r -- "${name//[-_.]/}"
+}
+
+homebrew_cask_app_names() {
+    # Prints "token|App Name.app" for each cask given, from the .app artifact in
+    # `brew info --cask --json=v2`. Pkg-only casks print nothing. The JSON is parsed with
+    # JavaScript for Automation because it ships with macOS and, unlike the plutil route used for
+    # `brew outdated`, accepts the null values brew info emits inside arrays.
+    # Usage: homebrew_cask_app_names token [token ...]
+    (( $# )) || return 0
+    local json tmp result rc
+    json=$(brew_as_user info --cask --json=v2 "$@" 2> /dev/null) || return 1
+    [[ -n "${json}" ]] || return 1
+    tmp=$(mktemp /private/tmp/aap_brewinfo_XXXXXX) || return 1
+    print -r -- "${json}" > "${tmp}"
+    result=$(/usr/bin/osascript -l JavaScript - "${tmp}" 2> /dev/null <<'JXA'
+    function run(argv) {
+        var text = $.NSString.stringWithContentsOfFileEncodingError(argv[0], $.NSUTF8StringEncoding, null);
+        if (!text) { throw new Error("unreadable"); }
+        var data = JSON.parse(text.js), lines = [];
+        (data.casks || []).forEach(function (cask) {
+            (cask.artifacts || []).forEach(function (artifact) {
+                if (!artifact || !Array.isArray(artifact.app)) { return; }
+                var name = "";
+                artifact.app.forEach(function (entry) {
+                    if (typeof entry === "string" && !name) { name = entry; }
+                    else if (entry && typeof entry.target === "string") { name = entry.target; }
+                });
+                if (typeof artifact.target === "string") { name = artifact.target; }
+                name = name.split("/").pop();
+                if (name) { lines.push(cask.token + "|" + name); }
+            });
+        });
+        return lines.join("\n");
+    }
+JXA
+)
+    rc=$?
+    rm -f "${tmp}"
+    (( rc == 0 )) || return 1
+    [[ -n "${result}" ]] && print -r -- "${result}"
+    return 0
+}
+
+homebrew_build_conflict_index() {
+    # Indexes the Installomator labels that conflict detection compares against, by .app bundle
+    # name and by normalized label name, and the outdated casks by .app bundle name.
+    # Usage: homebrew_build_conflict_index "<parsed cask lines from homebrew_parse_outdated_json>"
+    brewInstallomatorLabelByApp=()
+    brewInstallomatorLabelByName=()
+    brewCaskAppByToken=()
+
+    local label label_app_targetDir label_app_name
+    for label in ${=labelsArray} ${=requiredLabels} ${requiredLabelsArray[@]} ${convertedLabelsArray[@]}; do
+        [[ -z "${label}" ]] && continue
+        is_brew_label "${label}" && continue
+        [[ -z "${brewInstallomatorLabelByName[$(homebrew_normalize_name "${label}")]:-}" ]] \
+            && brewInstallomatorLabelByName[$(homebrew_normalize_name "${label}")]="${label}"
+        label_app_name=""
+        _aap_label_app_location "${label}" 2> /dev/null
+        label_app_name="${label_app_name:t}"
+        [[ -z "${label_app_name}" || "${label_app_name}" == ".app" ]] && continue
+        [[ -z "${brewInstallomatorLabelByApp[${label_app_name:l}]:-}" ]] \
+            && brewInstallomatorLabelByApp[${label_app_name:l}]="${label}"
+    done
+
+    local -a tokens
+    local pkg_name installed_ver current_ver token app
+    while IFS='|' read -r pkg_name installed_ver current_ver; do
+        [[ -n "${pkg_name}" ]] && tokens+=("${pkg_name}")
+    done <<< "${1}"
+    (( ${#tokens[@]} )) || return 0
+
+    local cask_apps
+    if ! cask_apps=$(homebrew_cask_app_names "${tokens[@]}"); then
+        log_warning "Homebrew: could not read cask app names from 'brew info'; casks are matched to Installomator labels by name only this run"
+        return 0
+    fi
+    while IFS='|' read -r token app; do
+        [[ -n "${token}" && -n "${app}" ]] && brewCaskAppByToken[$token]="${app}"
+    done <<< "${cask_apps}"
+}
+
 homebrew_should_queue() {
     # Decides whether an outdated Homebrew package should be queued, and whether queueing it
     # supersedes an Installomator label for the same software.
     #
-    # Usage: homebrew_should_queue "package-name" TRUE|FALSE   (second arg: also an Installomator label?)
+    # Usage: homebrew_should_queue "package-name" TRUE|FALSE ["installomator-label"]
+    # (second arg: also an Installomator label? third: the label it matched, which may differ)
     # Prints: QUEUE | QUEUE_SUPERSEDE | SKIP
     #
     # Note the asymmetry under HOMEBREW priority: HomebrewPreferredPackages inverts and names
     # the packages for which Installomator should win instead.
     local pkg_name="$1"
     local in_installomator="$2"
+    local matched_label="${3:-}"
 
     # Exact-element membership. The substring form `[[ " $list " == *" $x "* ]]` is IFS-dependent
     # and partial-matches (it would treat node@22 as preferred when only node is listed) - fix
@@ -9476,6 +9584,7 @@ homebrew_should_queue() {
     preferred_arr=(${=homebrew_preferred_packages_option})
     local in_preferred="FALSE"
     (( ${preferred_arr[(Ie)${pkg_name}]} )) && in_preferred="TRUE"
+    [[ -n "${matched_label}" ]] && (( ${preferred_arr[(Ie)${matched_label}]} )) && in_preferred="TRUE"
 
     if [[ "${homebrew_priority_option}" == "HOMEBREW" ]]; then
         if [[ "${in_preferred}" == "TRUE" ]]; then
@@ -9520,20 +9629,42 @@ homebrew_queue_package() {
     # RequiredLabels/ConvertedLabels entry that discovery itself did not queue is invisible to
     # conflict detection, and Installomator + Homebrew both install the same package (or, under
     # HomebrewPriority=HOMEBREW, the required label is never superseded at all).
+    #
+    # Cask tokens and label names often differ (google-chrome / googlechrome, 1password /
+    # 1password8), so a cask also matches a label that installs the same .app bundle, or whose
+    # name is the same once case, "-", "_" and "." are ignored (pkg casks such as microsoft-word
+    # have no .app artifact). Formulae match by exact name only. The index is built by
+    # homebrew_build_conflict_index; the matched label is what gets superseded.
     local -a installomator_arr
     installomator_arr=(${=labelsArray} ${=requiredLabels} ${requiredLabelsArray[@]} ${convertedLabelsArray[@]})
-    local in_installomator="FALSE"
-    (( ${installomator_arr[(Ie)${pkg_name}]} )) && in_installomator="TRUE"
+    local in_installomator="FALSE" matched_label="" match_reason="" cask_app=""
+    if (( ${installomator_arr[(Ie)${pkg_name}]} )); then
+        matched_label="${pkg_name}"
+        match_reason="same name"
+    elif [[ "${pkg_type}" == "cask" ]]; then
+        cask_app="${brewCaskAppByToken[$pkg_name]:-}"
+        if [[ -n "${cask_app}" ]] && [[ -n "${brewInstallomatorLabelByApp[${cask_app:l}]:-}" ]]; then
+            matched_label="${brewInstallomatorLabelByApp[${cask_app:l}]}"
+            match_reason="both install ${cask_app}"
+        elif [[ -n "${brewInstallomatorLabelByName[$(homebrew_normalize_name "${pkg_name}")]:-}" ]]; then
+            matched_label="${brewInstallomatorLabelByName[$(homebrew_normalize_name "${pkg_name}")]}"
+            match_reason="same normalized name"
+        fi
+    fi
+    if [[ -n "${matched_label}" ]]; then
+        in_installomator="TRUE"
+        log_verbose "Homebrew: ${pkg_type} ${pkg_name} matches Installomator label ${matched_label} (${match_reason})"
+    fi
 
     local decision
-    decision=$(homebrew_should_queue "${pkg_name}" "${in_installomator}")
+    decision=$(homebrew_should_queue "${pkg_name}" "${in_installomator}" "${matched_label}")
     if [[ "${decision}" == "SKIP" ]]; then
-        log_notice "Homebrew: skipping ${pkg_type} ${pkg_name} (Installomator preferred for this package)"
+        log_notice "Homebrew: skipping ${pkg_type} ${pkg_name} (Installomator label ${matched_label} is preferred for this package)"
         return 1
     fi
     if [[ "${decision}" == "QUEUE_SUPERSEDE" ]] && [[ "${in_installomator}" == "TRUE" ]]; then
-        brewSupersedingLabels+="${pkg_name} "
-        homebrew_plist_record HomebrewSupersededLabels "${pkg_name}"
+        brewSupersedingLabels+="${matched_label} "
+        homebrew_plist_record HomebrewSupersededLabels "${matched_label}"
     fi
 
     local brew_label display_suffix
@@ -9547,7 +9678,7 @@ homebrew_queue_package() {
 
     log_notice "Homebrew: queuing ${pkg_type} ${pkg_name} (${installed_ver} -> ${current_ver})"
     brewDisplayNames[$brew_label]="${pkg_name} (${display_suffix})"
-    brewIconPaths[$brew_label]=$(resolve_brew_icon_path "${pkg_type}" "${pkg_name}")
+    brewIconPaths[$brew_label]=$(resolve_brew_icon_path "${pkg_type}" "${pkg_name}" "${cask_app:-${brewCaskAppByToken[$pkg_name]:-}}")
     AAPVersionByLabel[$brew_label]="${current_ver}"
     AAPInstalledVersionByLabel[$brew_label]="${installed_ver}"
     homebrew_record_discovered "${brew_label}"
@@ -9634,6 +9765,7 @@ homebrew_discovery() {
             log_error "Homebrew: failed to parse 'brew outdated --json=v2' output for casks - aborting Homebrew discovery (this is a parse failure, not brew reporting zero outdated casks)"
             return 1
         fi
+        homebrew_build_conflict_index "${casks_parsed}"
         # Cask-pass icon, set once rather than per-package (resolving a real app icon per package
         # here would mean an extra mdfind for every outdated cask just to paint a progress window).
         # Comma-free per the same fix as resolve_brew_icon_path - see Bug 1.
@@ -11761,6 +11893,9 @@ main() {
     typeset -gA AAPInstalledVersionByLabel=()
     typeset -gA brewDisplayNames=()
     typeset -gA brewIconPaths=()
+    typeset -gA brewCaskAppByToken=()
+    typeset -gA brewInstallomatorLabelByApp=()
+    typeset -gA brewInstallomatorLabelByName=()
 
     # Determine if discovery should run based on workflow_disable_app_discovery_option and DiscoveryFrequency
     local run_discovery="FALSE"
