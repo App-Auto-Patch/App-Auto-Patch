@@ -345,6 +345,13 @@
             "description": "Manage outdated Homebrew formulae. Only applies when Homebrew Enabled is on.",
             "property_order": 1302
         },
+        "HomebrewWorkbrewEnabled": {
+            "type": "boolean",
+            "title": "Homebrew via Workbrew Enabled",
+            "default": false,
+            "description": "Manage Homebrew on Macs where Workbrew runs it (or where /etc/homebrew/brew.env forces another brew wrapper). When off, AAP leaves those Macs to Workbrew and Installomator keeps patching their apps. Only applies when Homebrew Enabled is on.",
+            "property_order": 1303
+        },
         "HomebrewPriority": {
             "type": "string",
             "title": "Homebrew Priority",
@@ -353,31 +360,31 @@
             "options": {
                 "enum": ["INSTALLOMATOR", "HOMEBREW"]
             },
-            "property_order": 1303
+            "property_order": 1304
         },
         "HomebrewPreferredPackages": {
             "type": "string",
             "title": "Homebrew Preferred Packages",
             "description": "Space-separated package names that invert Homebrew Priority per package. Under INSTALLOMATOR priority these come from Homebrew; under HOMEBREW priority they come from Installomator.",
-            "property_order": 1304
+            "property_order": 1305
         },
         "HomebrewBinaryPath": {
             "type": "string",
             "title": "Homebrew Binary Path",
             "description": "Full path to the brew binary. Auto-detected at /opt/homebrew/bin/brew and /usr/local/bin/brew when unset.",
-            "property_order": 1305
+            "property_order": 1306
         },
         "HomebrewIgnoredCasks": {
             "type": "string",
             "title": "Homebrew Ignored Casks",
             "description": "Space-separated cask names to never upgrade. Exact matches only.",
-            "property_order": 1306
+            "property_order": 1307
         },
         "HomebrewIgnoredFormulae": {
             "type": "string",
             "title": "Homebrew Ignored Formulae",
             "description": "Space-separated formula names to never upgrade. Exact matches only, so openssl does not match openssl@3.",
-            "property_order": 1307
+            "property_order": 1308
         },
         "DialogOnTop": {
             "type": "boolean",

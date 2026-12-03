@@ -3,6 +3,11 @@
 # Version 3
 
 ## Version 3.8.0
+### 02-Dec-2026 (3) - Build 3.8.0.2612021736
+- New `HomebrewWorkbrewEnabled` key (boolean, default `false`; CLI `--homebrew-workbrew-enabled` / `--homebrew-workbrew-disabled`). It decides whether AAP manages Homebrew on a Mac where Workbrew (or any wrapper forced by `HOMEBREW_FORCE_BREW_WRAPPER` in `/etc/homebrew/brew.env`) runs it. It is read only when `HomebrewEnabled` is `TRUE`.
+	- When it is not `TRUE` and a wrapper is forced, `get_homebrew_binary` logs that Homebrew is left to Workbrew and sets `brewWorkbrewSkipped`. Homebrew is not used on that Mac, nothing is superseded, and Installomator keeps patching its apps. Macs without Workbrew are unaffected
+	- Unlike a transient brew failure, this is a setting: a restore run purges queued Homebrew items from the report and store, `brew_install_package` drops the package (return 2), and the pending-apps dialog and Install Now prune Homebrew items through `homebrew_label_allowed`
+	- Added to `aapManagedPreferenceKeys`, the iMazing and Jamf manifests (Jamf `property_order` 1303; later Homebrew keys move down one), the All-Options examples and the Intune configuration
 ### 02-Dec-2026 (2) - Build 3.8.0.2612021549
 - Homebrew: Workbrew support and a review of the Homebrew logic.
 	- **Workbrew:** `homebrew_forced_wrapper` reads `HOMEBREW_FORCE_BREW_WRAPPER` from `/etc/homebrew/brew.env`. When it is set, brew refuses to run except through that wrapper, so AAP runs the wrapper as root (`sudo -u root -H env ...`) instead of the prefix owner. Workbrew's setuid wrapper accepts admins and switches to the `workbrew` account. The wrapper and its folder must be root-owned and not group or world writable, since `brew.env` itself is not root-owned under Workbrew. `HomebrewBinaryPath` is ignored, with a warning, when it names a different binary. Casks are allowed in wrapper mode, including `.pkg` casks, because Workbrew elevates them itself

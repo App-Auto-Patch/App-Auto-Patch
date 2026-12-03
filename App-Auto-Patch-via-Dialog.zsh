@@ -26,7 +26,7 @@
 
 scriptVersion="3.8.0"
 scriptDate="2026/12/02"
-scriptBuild="3.8.0.2612021549"
+scriptBuild="3.8.0.2612021736"
 scriptFunctionalName="App Auto-Patch"
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 autoload -Uz is-at-least
@@ -57,6 +57,7 @@ echo "
     [--homebrew-enabled] [--homebrew-disabled]
     [--homebrew-cask-enabled] [--homebrew-cask-disabled]
     [--homebrew-formula-enabled] [--homebrew-formula-disabled]
+    [--homebrew-workbrew-enabled] [--homebrew-workbrew-disabled]
     [--homebrew-priority=INSTALLOMATOR|HOMEBREW]
     [--homebrew-preferred-packages="pkg1 pkg2"]
     [--homebrew-binary-path=/path/to/brew]
@@ -220,6 +221,7 @@ echo "
     <key>HomebrewEnabled</key> <true/> | <false/>
     <key>HomebrewCaskEnabled</key> <true/> | <false/>
     <key>HomebrewFormulaEnabled</key> <true/> | <false/>
+    <key>HomebrewWorkbrewEnabled</key> <true/> | <false/>
     <key>HomebrewPriority</key> <string>INSTALLOMATOR | HOMEBREW</string>
     <key>HomebrewPreferredPackages</key> <string>token1 token2 ...</string>
     <key>HomebrewBinaryPath</key> <string>/opt/homebrew/bin/brew</string>
@@ -588,6 +590,7 @@ set_defaults() {
     brewBrewUser=""
     brewCasksAllowed=""
     brewWrapperMode=""
+    brewWorkbrewSkipped=""
     brewPrefix=""
     brewBinaryChecked=""
     brewBinaryUsable=""
@@ -1337,6 +1340,12 @@ get_options() {
             --homebrew-formula-disabled)
                 homebrew_formula_enabled_option="FALSE"
             ;;
+            --homebrew-workbrew-enabled)
+                homebrew_workbrew_enabled_option="TRUE"
+            ;;
+            --homebrew-workbrew-disabled)
+                homebrew_workbrew_enabled_option="FALSE"
+            ;;
             --homebrew-priority=*)
                 homebrew_priority_option="${1#*=}"
             ;;
@@ -1529,6 +1538,7 @@ sync_removed_managed_preferences() {
         DiscoveryFrequency ExcludedBackgroundLabels GitHubAPIAuthEnabled GitHubAPIToken \
         HomebrewBinaryPath HomebrewCaskEnabled HomebrewEnabled HomebrewFormulaEnabled \
         HomebrewIgnoredCasks HomebrewIgnoredFormulae HomebrewPreferredPackages HomebrewPriority \
+        HomebrewWorkbrewEnabled \
         IgnoreAppsInHomeFolder IgnoreDNDApps IgnoredLabels InstallomatorOptions \
         InstallomatorUpdateDisable InstallomatorVersion InstallomatorVersionCustomBranchName \
         InstallomatorVersionCustomRepoPath InteractiveMode MonthlyPatchingCadenceEnabled \
@@ -1858,6 +1868,8 @@ get_preferences() {
         homebrew_cask_enabled_managed=$(defaults read "${appAutoPatchManagedPLIST}" HomebrewCaskEnabled 2> /dev/null)
         local homebrew_formula_enabled_managed
         homebrew_formula_enabled_managed=$(defaults read "${appAutoPatchManagedPLIST}" HomebrewFormulaEnabled 2> /dev/null)
+        local homebrew_workbrew_enabled_managed
+        homebrew_workbrew_enabled_managed=$(defaults read "${appAutoPatchManagedPLIST}" HomebrewWorkbrewEnabled 2> /dev/null)
         local homebrew_priority_managed
         homebrew_priority_managed=$(defaults read "${appAutoPatchManagedPLIST}" HomebrewPriority 2> /dev/null)
         local homebrew_preferred_packages_managed
@@ -2045,6 +2057,8 @@ get_preferences() {
         homebrew_cask_enabled_local=$(defaults read "${appAutoPatchLocalPLIST}" HomebrewCaskEnabled 2> /dev/null)
         local homebrew_formula_enabled_local
         homebrew_formula_enabled_local=$(defaults read "${appAutoPatchLocalPLIST}" HomebrewFormulaEnabled 2> /dev/null)
+        local homebrew_workbrew_enabled_local
+        homebrew_workbrew_enabled_local=$(defaults read "${appAutoPatchLocalPLIST}" HomebrewWorkbrewEnabled 2> /dev/null)
         local homebrew_priority_local
         homebrew_priority_local=$(defaults read "${appAutoPatchLocalPLIST}" HomebrewPriority 2> /dev/null)
         local homebrew_preferred_packages_local
@@ -2147,6 +2161,8 @@ get_preferences() {
     { [[ -z "${homebrew_cask_enabled_managed}" ]] && [[ -z "${homebrew_cask_enabled_option}" ]] && [[ -n "${homebrew_cask_enabled_local}" ]]; } && homebrew_cask_enabled_option="${homebrew_cask_enabled_local}"
     [[ -n "${homebrew_formula_enabled_managed}" ]] && homebrew_formula_enabled_option="${homebrew_formula_enabled_managed}"
     { [[ -z "${homebrew_formula_enabled_managed}" ]] && [[ -z "${homebrew_formula_enabled_option}" ]] && [[ -n "${homebrew_formula_enabled_local}" ]]; } && homebrew_formula_enabled_option="${homebrew_formula_enabled_local}"
+    [[ -n "${homebrew_workbrew_enabled_managed}" ]] && homebrew_workbrew_enabled_option="${homebrew_workbrew_enabled_managed}"
+    { [[ -z "${homebrew_workbrew_enabled_managed}" ]] && [[ -z "${homebrew_workbrew_enabled_option}" ]] && [[ -n "${homebrew_workbrew_enabled_local}" ]]; } && homebrew_workbrew_enabled_option="${homebrew_workbrew_enabled_local}"
     [[ -n "${homebrew_priority_managed}" ]] && homebrew_priority_option="${homebrew_priority_managed}"
     { [[ -z "${homebrew_priority_managed}" ]] && [[ -z "${homebrew_priority_option}" ]] && [[ -n "${homebrew_priority_local}" ]]; } && homebrew_priority_option="${homebrew_priority_local}"
     [[ -n "${homebrew_preferred_packages_managed}" ]] && homebrew_preferred_packages_option="${homebrew_preferred_packages_managed}"
@@ -2360,6 +2376,7 @@ get_preferences() {
     log_verbose "homebrew_enabled_option: $homebrew_enabled_option"
     log_verbose "homebrew_cask_enabled_option: $homebrew_cask_enabled_option"
     log_verbose "homebrew_formula_enabled_option: $homebrew_formula_enabled_option"
+    log_verbose "homebrew_workbrew_enabled_option: $homebrew_workbrew_enabled_option"
     log_verbose "homebrew_priority_option: $homebrew_priority_option"
     log_verbose "homebrew_preferred_packages_option: $homebrew_preferred_packages_option"
     log_verbose "homebrew_binary_path_option: $homebrew_binary_path_option"
@@ -3060,6 +3077,20 @@ manage_parameter_options() {
     esac
     defaults write "${appAutoPatchLocalPLIST}" HomebrewFormulaEnabled -bool "${homebrew_formula_enabled_option:l}"
     log_verbose "homebrew_formula_enabled_option is: ${homebrew_formula_enabled_option}"
+
+    # HomebrewWorkbrewEnabled: whether AAP manages Homebrew on a Mac where Workbrew (or another
+    # wrapper forced by /etc/homebrew/brew.env) runs it. Only used when HomebrewEnabled is TRUE.
+    case "${homebrew_workbrew_enabled_option:l}" in
+        1|true)  homebrew_workbrew_enabled_option="TRUE" ;;
+        0|false) homebrew_workbrew_enabled_option="FALSE" ;;
+        "")      homebrew_workbrew_enabled_option="FALSE" ;;
+        *)
+            log_error "HomebrewWorkbrewEnabled must be a boolean (or TRUE/FALSE); using FALSE."
+            homebrew_workbrew_enabled_option="FALSE"
+        ;;
+    esac
+    defaults write "${appAutoPatchLocalPLIST}" HomebrewWorkbrewEnabled -bool "${homebrew_workbrew_enabled_option:l}"
+    log_verbose "homebrew_workbrew_enabled_option is: ${homebrew_workbrew_enabled_option}"
 
     # HomebrewPriority accepts only INSTALLOMATOR or HOMEBREW; anything else falls back with a warning.
     case "${homebrew_priority_option:u}" in
@@ -9383,10 +9414,16 @@ get_homebrew_binary() {
     brewBrewUser=""
     brewCasksAllowed="FALSE"
     brewWrapperMode="FALSE"
+    brewWorkbrewSkipped="FALSE"
     brewPrefix=""
 
     local wrapper candidate="" probe
     wrapper=$(homebrew_forced_wrapper) || return 1
+    if [[ -n "${wrapper}" && "${homebrew_workbrew_enabled_option}" != "TRUE" ]]; then
+        log_info "Homebrew on this Mac runs through ${wrapper} (Workbrew) and HomebrewWorkbrewEnabled is not TRUE; leaving it to Workbrew."
+        brewWorkbrewSkipped="TRUE"
+        return 1
+    fi
     if [[ -n "${wrapper}" ]]; then
         if [[ -n "${homebrew_binary_path_option}" && "${homebrew_binary_path_option}" != "${wrapper}" ]]; then
             log_warning "Homebrew: ignoring HomebrewBinaryPath ${homebrew_binary_path_option}; /etc/homebrew/brew.env requires ${wrapper}."
@@ -9736,6 +9773,9 @@ homebrew_label_allowed() {
     type=$(homebrew_label_type "${label}")
     name=$(homebrew_label_name "${label}")
     [[ "${homebrew_enabled_option}" == "TRUE" ]] || return 1
+    if [[ "${homebrew_workbrew_enabled_option}" != "TRUE" ]] && [[ -n "$(homebrew_forced_wrapper 2> /dev/null)" ]]; then
+        return 1
+    fi
     homebrew_valid_name "${name}" || return 1
     homebrew_type_enabled "${type}" || return 1
     homebrew_is_ignored "${type}" "${name}" && return 1
@@ -10124,6 +10164,12 @@ homebrew_restore_queue() {
         return 0
     fi
     if ! get_homebrew_binary; then
+        if [[ "${brewWorkbrewSkipped}" == "TRUE" ]]; then
+            # A setting, not a transient failure: drop what an earlier run queued.
+            homebrew_purge_report_items
+            homebrew_store_reset
+            return 0
+        fi
         # Keep the persisted queue for a later run, but offer nothing now and supersede nothing,
         # so Installomator patches any app Homebrew cannot patch this run.
         log_warning "Homebrew is not available this run; queued Homebrew packages are kept for the next run"
@@ -10376,6 +10422,10 @@ brew_install_package() {
     # Checked first: when brew is unavailable the restored queue is left empty on purpose, and
     # the package must stay queued rather than be dropped as "no longer queued".
     if ! get_homebrew_binary; then
+        if [[ "${brewWorkbrewSkipped}" == "TRUE" ]]; then
+            homebrew_forget_label "${label}"
+            return 2
+        fi
         brewFailureText[$label]="Homebrew is not available"
         return 1
     fi

@@ -84,6 +84,8 @@
 <true/>
 <key>HomebrewFormulaEnabled</key>
 <true/>
+<key>HomebrewWorkbrewEnabled</key>
+<false/>
 <key>HomebrewPriority</key>
 <string>INSTALLOMATOR</string>
 <key>HomebrewPreferredPackages</key>
