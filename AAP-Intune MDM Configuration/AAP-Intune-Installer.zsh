@@ -6,7 +6,7 @@
 # https://github.com/App-Auto-Patch/App-Auto-Patch
 # by Andrew Spokes (@TechTrekkie)
 # 2026/01/29
-# Hash currently set to the 3.7.7 version
+# Hash currently set to the 3.7.8 version
 
 # Path to the AAP working folder:
 AAP_FOLDER="/Library/Management/AppAutoPatch"
@@ -19,7 +19,7 @@ AAP_LOCAL_PLIST="${AAP_FOLDER}/xyz.techitout.appAutoPatch" # No trailing ".plist
 INSTALL_VERSION="main"
 
 # Hash of downloaded script for security reasons:
-HASH_CHECK=4d0d316d1e6d5c25c0664bcd63f60c8f18ef7f914ee6c96452642dba2962c1e7
+HASH_CHECK=febbccdcedb82f85b95bc6d8fe3c29cd9c669e7ceaf06a0f02d12ce15be4009b
 
 # Temporary download folder
 AAP_TEMP="/var/tmp/temp_aap"
