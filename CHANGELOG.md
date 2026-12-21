@@ -4,6 +4,13 @@ This is a user-facing summary of App Auto-Patch releases: what changed, what's n
 
 # Version 3
 
+## Version 3.7.8
+### 21-Dec-2026
+
+**Fixes**
+
+- Fixed: when `DiscoveryFrequency` skipped discovery, an app the user had removed since the last discovery was still offered in the dialog, and clicking Update or reaching the deadline ran Installomator for it, which installs a missing app again. AAP now saves where each queued app was found, and on later runs removes a label from the queue when that app is gone. Labels in `RequiredLabels`, and apps being moved out of the home folder by `ConvertAppsInHomeFolder`, are kept. Apps queued by an earlier version have no saved location and stay queued until the next discovery. (#380)
+
 ## Version 3.7.7
 ### 11-Nov-2026
 

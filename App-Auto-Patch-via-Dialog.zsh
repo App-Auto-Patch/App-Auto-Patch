@@ -24,9 +24,9 @@
 # Script Version and Variables
 # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
 
-scriptVersion="3.7.7"
-scriptDate="2026/11/11"
-scriptBuild="3.7.7.2611111148"
+scriptVersion="3.7.8"
+scriptDate="2026/12/21"
+scriptBuild="3.7.8.2612211200"
 scriptFunctionalName="App Auto-Patch"
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 autoload -Uz is-at-least
@@ -7692,6 +7692,7 @@ workflow_pending_apps_dialog() {
     # policy the queue path applies, so Install Now never patches an app the dialog omitted and
     # never silently drops one it listed.
     _load_effective_label_policy
+    local -a _convertedLabels=($(defaults read "${appAutoPatchLocalPLIST}" ConvertedLabels 2> /dev/null | awk '{printf "%s ",$NF}' | tr -c -d "[:alnum:][:space:][\-_]" | tr -s "[:space:]"))
 
     local -a pendingItems=()
     local _label _disp _inst _nver
@@ -7705,6 +7706,11 @@ workflow_pending_apps_dialog() {
             log_verbose "Pending apps dialog: pruning '${_label}' from the queue (excluded by IgnoredLabels policy)."
             remove_aap_report_item "${_label}"
             remove_discovered_label "${_label}"
+            continue
+        fi
+        # The app was removed after discovery: do not offer it, or Install Now would install it
+        # again (#380). Required and converted labels are kept.
+        if prune_uninstalled_queued_label "${_label}" "Pending apps dialog" "${aapPolicyRequired[@]}" "${_convertedLabels[@]}"; then
             continue
         fi
         pendingItems+=("${_label}"$'\t'"${_disp}"$'\t'"${_inst}"$'\t'"${_nver}")
@@ -8846,11 +8852,14 @@ function write_aap_report_item() {
     # AAPVersionByLabel associative array, and is what allows a DiscoveryFrequency-skipped run
     # to know both WHICH apps are queued and WHAT versions are involved.
     #
-    # Usage: write_aap_report_item "label" "displayName" "installedVersion" "newVersion"
+    # Usage: write_aap_report_item "label" "displayName" "installedVersion" "newVersion" ["appPath"]
+    # appPath is the installed app bundle discovery found for this label. It is stored as app_path
+    # so a DiscoveryFrequency-skipped run can tell that the app was removed after discovery (#380).
     local label="$1"
     local displayName="${2:-$1}"
     local installedVersion="${3:-}"
     local newVersion="${4:-}"
+    local appPath="${5:-}"
     local plistFile="${appAutoPatchReportPLIST}.plist"
 
     if [[ ! -f "$plistFile" ]]; then
@@ -8871,6 +8880,12 @@ function write_aap_report_item() {
     /usr/libexec/PlistBuddy -c "Add :ItemsToInstall:${nextIndex}:installed_version string \"${installedVersion}\"" "$plistFile" 2> /dev/null
     /usr/libexec/PlistBuddy -c "Add :ItemsToInstall:${nextIndex}:version_to_install string \"${newVersion}\"" "$plistFile" 2> /dev/null
     /usr/libexec/PlistBuddy -c "Add :ItemsToInstall:${nextIndex}:date_discovered string \"$(date +$timestamp_format)\"" "$plistFile" 2> /dev/null
+    if [[ -n "$appPath" ]]; then
+        # Escape backslashes and double quotes so PlistBuddy stores the path as-is.
+        local escapedAppPath="${appPath//\\/\\\\}"
+        escapedAppPath="${escapedAppPath//\"/\\\"}"
+        /usr/libexec/PlistBuddy -c "Add :ItemsToInstall:${nextIndex}:app_path string \"${escapedAppPath}\"" "$plistFile" 2> /dev/null
+    fi
 
     defaults write "${appAutoPatchReportPLIST}" LastUpdated -string "$(date +$timestamp_format)" 2> /dev/null
 }
@@ -8956,15 +8971,64 @@ function get_aap_report_entries() {
     '
 }
 
+function get_aap_report_item_app_path() {
+    # Prints the app_path saved for a queued label in the report PLIST's ItemsToInstall array, or
+    # nothing when the label has no entry or the entry has no app_path (written before 3.7.8).
+    #
+    # Usage: get_aap_report_item_app_path "labelname"
+    local label="$1"
+    local plistFile="${appAutoPatchReportPLIST}.plist"
+    [[ -f "$plistFile" ]] || return 0
+
+    /usr/libexec/PlistBuddy -c "Print :ItemsToInstall" "$plistFile" 2> /dev/null | awk -v target="$label" '
+        /^    Dict \{/ { name = ""; apath = "" }
+        /^        name = / { name = $0; sub(/^        name = /, "", name) }
+        /^        app_path = / { apath = $0; sub(/^        app_path = /, "", apath) }
+        /^    \}/ { if (name == target && done != 1) { print apath; done = 1 } }
+    '
+}
+
+function prune_uninstalled_queued_label() {
+    # Returns 0 (and removes the label from the report PLIST and DiscoveredLabels) when a queued
+    # label's app was removed after discovery. When discovery is skipped (DiscoveryFrequency), the
+    # queue comes from the last discovery; without this check AAP keeps offering an app the user
+    # has since deleted, and Installomator would install it again (#380).
+    # Returns 1 (keep the label) when:
+    #   - the label is in the keep list the caller passes (RequiredLabels, which installs a label
+    #     whether or not it is present, and ConvertedLabels, whose home-folder copy discovery
+    #     deletes on purpose), or
+    #   - the report entry has no app_path (queued by an older version, or not in the report), or
+    #   - the saved app_path still exists.
+    # ${2} is a short log context. Callers pass the required-label list after it.
+    #
+    # Usage: prune_uninstalled_queued_label "labelname" "context" requiredLabel1 requiredLabel2 ...
+    local label="$1"
+    local context="${2:-Queue}"
+    shift 2 2> /dev/null
+    local -a required=("$@")
+    [[ -z "$label" ]] && return 1
+    (( ${required[(Ie)${label}]} )) && return 1
+
+    local savedAppPath
+    savedAppPath=$(get_aap_report_item_app_path "$label")
+    [[ -z "$savedAppPath" ]] && return 1
+    [[ -e "$savedAppPath" ]] && return 1
+
+    log_notice "${context}: '${label}' is no longer installed (${savedAppPath} not found); removing it from the queue."
+    remove_aap_report_item "$label"
+    remove_discovered_label "$label"
+    return 0
+}
+
 function queueLabel() {
     log_notice "Queueing $label_name"
     labelsArray+="$label_name "
     log_verbose "$labelsArray"
 
     # Persist this queued item to the report PLIST (name, display name, installed & available
-    # versions) so it survives across DiscoveryFrequency-skipped runs and can be consumed
-    # externally for reporting (see: write_aap_report_item).
-    write_aap_report_item "$label_name" "$name" "$previousVersion" "$appNewVersion"
+    # versions, installed app path) so it survives across DiscoveryFrequency-skipped runs and can
+    # be consumed externally for reporting (see: write_aap_report_item).
+    write_aap_report_item "$label_name" "$name" "$previousVersion" "$appNewVersion" "$appPath"
 }
 
 _resolve_label_staging_info() {
@@ -11195,6 +11259,25 @@ main() {
             labelsArray="${allowedLabels[*]}"
         fi
     fi
+
+    # Drop queued labels whose app was removed after discovery (#380). On a DiscoveryFrequency-
+    # skipped run the queue comes from DiscoveredLabels and the report PLIST, which are not checked
+    # against what is installed now; Installomator would install a missing app again. Labels in
+    # RequiredLabels are kept, and so are entries without a saved app_path (older versions).
+    # ConvertedLabels are kept too: discovery deletes the home-folder copy on purpose so
+    # Installomator installs the app in its default location.
+    local -a installedQueueLabels=()
+    local -a requiredForPrune=("${requiredLabelsArray[@]}" ${=requiredLabels} "${convertedLabelsArray[@]}")
+    local queuedCandidate
+    for queuedCandidate in ${(s/ /)labelsArray}; do
+        [[ -z "${queuedCandidate}" ]] && continue
+        if prune_uninstalled_queued_label "${queuedCandidate}" "Queue" "${requiredForPrune[@]}"; then
+            unset "AAPVersionByLabel[$queuedCandidate]" "AAPInstalledVersionByLabel[$queuedCandidate]" 2> /dev/null
+            continue
+        fi
+        installedQueueLabels+=("${queuedCandidate}")
+    done
+    labelsArray="${installedQueueLabels[*]}"
 
     appNamesArray=()
     # Get App Names for each label in labelsArray
