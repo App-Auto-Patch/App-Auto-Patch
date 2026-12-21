@@ -2,6 +2,16 @@
 
 # Version 3
 
+## Version 3.7.8
+### 21-Dec-2026 (1) - Build 3.7.8.2612211200
+- [#380](https://github.com/App-Auto-Patch/App-Auto-Patch/issues/380): on a DiscoveryFrequency-skipped run the queue comes from `DiscoveredLabels` and the report plist's `ItemsToInstall`, and neither was checked against what is installed now. An app removed after discovery stayed in the dialog, and Installomator would install it again.
+  - `queueLabel` passes `$appPath` (the bundle `verifyApp` checked) to `write_aap_report_item`, which saves it as `app_path` in the `ItemsToInstall` entry. Backslashes and double quotes in the path are escaped for PlistBuddy.
+  - New `get_aap_report_item_app_path` reads `app_path` for a label. New `prune_uninstalled_queued_label` removes a label with `remove_aap_report_item` and `remove_discovered_label` when its saved `app_path` no longer exists, and logs it.
+  - A label is kept when it is in `RequiredLabels` or `ConvertedLabels` (discovery deletes the home-folder copy of a converted app on purpose), when its entry has no `app_path` (written by an earlier version, or not in the report), or when the path still exists.
+  - `main` applies the check to `labelsArray` after the IgnoredLabels / ignore-all filtering and before `appNamesArray` is built, in both the normal path and the pending-apps Install Now path. A pruned label's `AAPVersionByLabel` / `AAPInstalledVersionByLabel` entries are unset.
+  - `workflow_pending_apps_dialog` applies the same check next to the IgnoredLabels pruning, using `aapPolicyRequired` and `ConvertedLabels` from the local plist. If nothing is left, the up-to-date dialog is shown.
+  - On a run where discovery runs, every queued entry has just been found, so the check changes nothing.
+
 ## Version 3.7.7
 ### 11-Nov-2026 (4) - Build 3.7.7.2611111148
 - [#345](https://github.com/App-Auto-Patch/App-Auto-Patch/issues/345): profile manifests and example profiles.
